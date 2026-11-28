@@ -373,9 +373,12 @@ impl crate::framework::rest::RestSnapshot for BinanceRestSnapshot {
             .fetch_depth(symbol, BINANCE_REST_DEPTH)
             .await
             .map_err(|e| {
-                crate::errors::ExchangeError::IoError(std::io::Error::other(
-                    e.to_string(),
-                ))
+                match e.downcast::<crate::framework::venue_http::VenueHttpError>() {
+                    Ok(venue) => crate::errors::ExchangeError::VenueHttp(venue),
+                    Err(other) => crate::errors::ExchangeError::IoError(
+                        std::io::Error::other(other.to_string()),
+                    ),
+                }
             })?;
         Ok(snap.to_normalized(symbol))
     }

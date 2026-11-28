@@ -109,16 +109,14 @@ impl TradesRestFetch for BinanceTradesFetch {
             let url = format!(
                 "https://api.binance.com/api/v3/historicalTrades?symbol={wire_symbol}&fromId={from}&limit=1000"
             );
-            let rows: Vec<Row> = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| invalid(format!("binance trades fetch: {e}")))?
-                .error_for_status()
-                .map_err(|e| invalid(format!("binance trades fetch: {e}")))?
-                .json()
-                .await
-                .map_err(|e| invalid(format!("binance trades parse: {e}")))?;
+            let rows: Vec<Row> =
+                crate::framework::venue_http::send_gated("binance", client.get(&url))
+                    .await?
+                    .json()
+                    .await
+                    .map_err(|e| {
+                        invalid(format!("binance trades parse: {}", e.without_url()))
+                    })?;
             let n = rows.len();
             for r in rows {
                 if r.id <= pos.id {
@@ -188,16 +186,14 @@ impl TradesRestFetch for BitsoTradesFetch {
             let url = format!(
                 "https://api.bitso.com/v3/trades/?book={wire_symbol}&marker={marker}&sort=asc&limit=100"
             );
-            let env: Envelope = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| invalid(format!("bitso trades fetch: {e}")))?
-                .error_for_status()
-                .map_err(|e| invalid(format!("bitso trades fetch: {e}")))?
-                .json()
-                .await
-                .map_err(|e| invalid(format!("bitso trades parse: {e}")))?;
+            let env: Envelope =
+                crate::framework::venue_http::send_gated("bitso", client.get(&url))
+                    .await?
+                    .json()
+                    .await
+                    .map_err(|e| {
+                        invalid(format!("bitso trades parse: {}", e.without_url()))
+                    })?;
             if !env.success {
                 return Err(invalid("bitso trades fetch: success=false".into()));
             }
@@ -282,16 +278,14 @@ impl TradesRestFetch for CoinbaseTradesFetch {
             let url = format!(
                 "https://api.coinbase.com/api/v3/brokerage/market/products/{wire_symbol}/ticker?limit=100&start={start_sec}&end={now_sec}"
             );
-            let env: Envelope = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| invalid(format!("coinbase trades fetch: {e}")))?
-                .error_for_status()
-                .map_err(|e| invalid(format!("coinbase trades fetch: {e}")))?
-                .json()
-                .await
-                .map_err(|e| invalid(format!("coinbase trades parse: {e}")))?;
+            let env: Envelope =
+                crate::framework::venue_http::send_gated("coinbase", client.get(&url))
+                    .await?
+                    .json()
+                    .await
+                    .map_err(|e| {
+                        invalid(format!("coinbase trades parse: {}", e.without_url()))
+                    })?;
             if env.trades.is_empty() {
                 break;
             }
