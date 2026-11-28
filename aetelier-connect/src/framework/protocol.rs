@@ -37,6 +37,9 @@ pub enum ControlAction {
     Ignore,
     /// Reply with this frame (server-driven echo pings, e.g. HTX `{ping:int}`).
     Reply(Message),
+    ShutdownAt {
+        epoch_ms: u64,
+    },
 }
 
 /// Classification of an inbound frame as a subscription acknowledgement.

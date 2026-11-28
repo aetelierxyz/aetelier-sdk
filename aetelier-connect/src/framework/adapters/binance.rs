@@ -29,7 +29,7 @@ use crate::framework::model::{
     DomainEvent, Normalizer, ReconstructionModel, SeqPredicate, SnapshotSource,
 };
 use crate::framework::protocol::DeclaredSet;
-use crate::framework::protocol::{AckOutcome, Heartbeat, ProtocolHooks};
+use crate::framework::protocol::{AckOutcome, ControlAction, Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
 use crate::framework::symbol::SymbolCodec;
 use crate::sources::binance::decoder::BinanceDecoder;
@@ -96,6 +96,21 @@ impl ProtocolHooks for BinanceHooks {
 
     fn connection_lifetime(&self) -> Option<Duration> {
         BINANCE_PROFILE.budget.connection_lifetime
+    }
+
+    fn on_inbound_control(&self, text: &str) -> ControlAction {
+        if !text.contains("serverShutdown") {
+            return ControlAction::Ignore;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+            return ControlAction::Ignore;
+        };
+        let event = v.get("event").or_else(|| v.get("data")).unwrap_or(&v);
+        if event.get("e").and_then(|e| e.as_str()) != Some("serverShutdown") {
+            return ControlAction::Ignore;
+        }
+        let epoch_ms = event.get("T").and_then(|t| t.as_u64()).unwrap_or(0);
+        ControlAction::ShutdownAt { epoch_ms }
     }
 
     /// Binance answers `SUBSCRIBE` with `{"result":null,"id":1}` and rejects
@@ -494,5 +509,55 @@ mod tests {
             BinanceHooks.connection_lifetime(),
             Some(Duration::from_secs(24 * 60 * 60))
         );
+    }
+
+    #[test]
+    fn a_stream_shutdown_notice_carries_its_time() {
+        let frame = r#"{"e":"serverShutdown","E":1764316800000,"T":1764317400000}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(frame),
+            ControlAction::ShutdownAt {
+                epoch_ms: 1_764_317_400_000
+            }
+        ));
+    }
+
+    #[test]
+    fn an_api_shutdown_envelope_carries_its_time() {
+        let frame =
+            r#"{"event":{"e":"serverShutdown","E":1764316800000,"T":1764317400000}}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(frame),
+            ControlAction::ShutdownAt {
+                epoch_ms: 1_764_317_400_000
+            }
+        ));
+    }
+
+    #[test]
+    fn a_shutdown_notice_without_a_time_rotates_at_once() {
+        let frame = r#"{"e":"serverShutdown","E":1764316800000}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(frame),
+            ControlAction::ShutdownAt { epoch_ms: 0 }
+        ));
+    }
+
+    #[test]
+    fn data_and_ack_frames_are_not_shutdown_notices() {
+        let depth =
+            r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":2,"b":[],"a":[]}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(depth),
+            ControlAction::Ignore
+        ));
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(r#"{"result":null,"id":1}"#),
+            ControlAction::Ignore
+        ));
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(r#"{"e":"serverShutdownX"}"#),
+            ControlAction::Ignore
+        ));
     }
 }
