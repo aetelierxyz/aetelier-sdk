@@ -55,12 +55,13 @@ pub struct RateLimit {
     pub count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApiError {
     pub status: u16,
     pub code: Option<i64>,
     pub msg: String,
     pub retry_after_ms: Option<u64>,
+    pub data: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -102,6 +103,7 @@ impl ApiResponse {
                 code: None,
                 msg: format!("status {}", self.status),
                 retry_after_ms: None,
+                data: None,
             }),
         }
     }
@@ -156,6 +158,7 @@ impl WssDecoder for ApiDecoder {
                         .get("data")
                         .and_then(|d| d.get("retryAfter"))
                         .and_then(|r| r.as_u64()),
+                    data: e.get("data").cloned(),
                 });
             let rate_limits = obj
                 .get("rateLimits")
