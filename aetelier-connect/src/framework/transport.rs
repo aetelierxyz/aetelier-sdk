@@ -83,6 +83,13 @@ pub(crate) fn decode_ping_send_us(payload: &[u8]) -> Option<u64> {
     <[u8; 8]>::try_from(payload).ok().map(u64::from_le_bytes)
 }
 
+async fn outbound_recv(rx: &mut Option<mpsc::Receiver<Message>>) -> Option<Message> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn elapsed_at(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -123,6 +130,7 @@ pub struct WssTransport<H: ProtocolHooks, D: WssDecoder> {
     hooks: Arc<H>,
     symbols: Vec<String>,
     declared: aetelier_types::config::markets::market_config::DeclaredSet,
+    outbound: Option<mpsc::Receiver<Message>>,
     _decoder: PhantomData<fn() -> D>,
 }
 
@@ -137,8 +145,14 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
             hooks,
             symbols,
             declared,
+            outbound: None,
             _decoder: PhantomData,
         }
+    }
+
+    pub fn with_outbound(mut self, outbound: mpsc::Receiver<Message>) -> Self {
+        self.outbound = Some(outbound);
+        self
     }
 
     /// Run the message loop until the connection closes, goes stale, or `tx`'s
@@ -165,7 +179,7 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
     /// [`run`](Self::run) with explicit connect/staleness deadlines — the
     /// production consts in the public path, short values in tests.
     pub(crate) async fn run_with_deadlines(
-        self,
+        mut self,
         tx: mpsc::Sender<(D::Event, u64)>,
         rtt_us: Arc<AtomicU64>,
         metrics: SourceMetrics,
@@ -173,6 +187,7 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
         stale_after: Duration,
         mut shutdown: Option<watch::Receiver<bool>>,
     ) -> WssExitReason {
+        let mut outbound = self.outbound.take();
         // 1. Bootstrap (token / dynamic URL / login). Default no-op.
         let prepared = match self.hooks.prepare().await {
             Ok(p) => p,
@@ -392,6 +407,18 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
                         ),
                     );
                     break;
+                }
+                frame = outbound_recv(&mut outbound), if outbound.is_some() => {
+                    match frame {
+                        Some(frame) => {
+                            if let Err(e) = writer.lock().await.send(frame).await {
+                                exit = WssExitReason::Transport(e);
+                                break;
+                            }
+                        }
+                        None => outbound = None,
+                    }
+                    continue;
                 }
                 _ = hb_dead_rx.changed() => {
                     if *hb_dead_rx.borrow() {
