@@ -1,0 +1,359 @@
+use std::str::FromStr;
+use std::time::Duration;
+
+use aetelier_connect::framework::private::request::{
+    CancelOrder, NewOrder, OrderRef, OrderStatus, Side, SymbolFilters, TimeInForce, dec,
+    decimal_text,
+};
+use aetelier_connect::framework::private::session::{
+    ApiSession, Security, SessionConfig,
+};
+use aetelier_connect::framework::private::sign::{KeyEnv, KeyMaterial};
+use aetelier_connect::framework::private::status::{AccountEvent, ExecutionType};
+use rust_decimal::Decimal;
+use serde_json::{Map, json};
+use tokio::sync::mpsc;
+
+const DEFAULT_ENDPOINT: &str = "wss://ws-api.testnet.binance.vision/ws-api/v3";
+const DEFAULT_SYMBOL: &str = "BTCUSDT";
+const DEFAULT_API_KEY_ENV: &str = "BINANCE_TESTNET_API_KEY";
+const DEFAULT_ED25519_ENV: &str = "BINANCE_TESTNET_ED25519_KEY";
+const EVENT_WAIT: Duration = Duration::from_secs(10);
+
+struct Args {
+    endpoint: String,
+    symbol: String,
+    api_key_env: String,
+    ed25519_env: String,
+}
+
+fn parse_args() -> Args {
+    let mut args = std::env::args().skip(1);
+    let mut parsed = Args {
+        endpoint: DEFAULT_ENDPOINT.to_string(),
+        symbol: DEFAULT_SYMBOL.to_string(),
+        api_key_env: DEFAULT_API_KEY_ENV.to_string(),
+        ed25519_env: DEFAULT_ED25519_ENV.to_string(),
+    };
+    while let Some(flag) = args.next() {
+        let value = args.next().unwrap_or_default();
+        match flag.as_str() {
+            "--endpoint" => parsed.endpoint = value,
+            "--symbol" => parsed.symbol = value,
+            "--api-key-env" => parsed.api_key_env = value,
+            "--ed25519-key-env" => parsed.ed25519_env = value,
+            other => {
+                eprintln!("unknown flag {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    parsed
+}
+
+fn step(name: &str, outcome: Result<String, String>) -> bool {
+    match outcome {
+        Ok(detail) => {
+            println!("ok    {name}: {detail}");
+            true
+        }
+        Err(why) => {
+            println!("FAIL  {name}: {why}");
+            false
+        }
+    }
+}
+
+fn floor_to(value: Decimal, step: Decimal) -> Decimal {
+    if step.is_zero() {
+        return value;
+    }
+    (value / step).floor() * step
+}
+
+fn ceil_to(value: Decimal, step: Decimal) -> Decimal {
+    if step.is_zero() {
+        return value;
+    }
+    (value / step).ceil() * step
+}
+
+async fn wait_for_report(
+    events: &mut mpsc::Receiver<aetelier_connect::framework::private::api::ApiEvent>,
+    client_order_id: &str,
+    wanted: ExecutionType,
+) -> Result<OrderStatus, String> {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("no {wanted:?} report within {EVENT_WAIT:?}"));
+        }
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .map_err(|_| format!("no {wanted:?} report within {EVENT_WAIT:?}"))?
+            .ok_or_else(|| "event channel closed".to_string())?;
+        if let Ok(AccountEvent::Execution(report)) = AccountEvent::parse(&event)
+            && (report.client_order_id == client_order_id
+                || report.orig_client_order_id.as_deref() == Some(client_order_id))
+            && report.execution_type == wanted
+        {
+            return Ok(report.status);
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args = parse_args();
+    let env = KeyEnv {
+        api_key_env: args.api_key_env.clone(),
+        hmac_secret_env: None,
+        ed25519_key_env: Some(args.ed25519_env.clone()),
+    };
+    let material = match KeyMaterial::from_env(&env, |name| std::env::var(name).ok()) {
+        Ok(material) => material,
+        Err(why) => {
+            println!("FAIL  key material: {why}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "smoke {} {} key kind {:?}",
+        args.endpoint,
+        args.symbol,
+        material.signer.kind()
+    );
+
+    let config = SessionConfig::new(args.endpoint.clone());
+    let (session, mut events) = ApiSession::connect(config, material);
+    let mut all_ok = true;
+
+    all_ok &= step(
+        "time",
+        session
+            .sync_clock()
+            .await
+            .map(|offset| format!("clock offset {offset} ms"))
+            .map_err(|e| e.to_string()),
+    );
+    all_ok &= step(
+        "session.logon",
+        session
+            .logon()
+            .await
+            .map(|r| format!("authorizedSince {}", r["authorizedSince"]))
+            .map_err(|e| e.to_string()),
+    );
+    all_ok &= step(
+        "session.status",
+        session
+            .status()
+            .await
+            .map(|r| format!("apiKey present {}", !r["apiKey"].is_null()))
+            .map_err(|e| e.to_string()),
+    );
+    all_ok &= step(
+        "userDataStream.subscribe",
+        session
+            .subscribe_events(None)
+            .await
+            .map(|id| format!("subscriptionId {id}"))
+            .map_err(|e| e.to_string()),
+    );
+    if !all_ok {
+        session.drain().await;
+        std::process::exit(1);
+    }
+
+    let mut info_params = Map::new();
+    info_params.insert("symbols".into(), json!([args.symbol]));
+    let filters = match session
+        .call("exchangeInfo", info_params, Security::Public)
+        .await
+    {
+        Ok(info) => {
+            let symbol = info["symbols"]
+                .as_array()
+                .and_then(|s| s.first())
+                .cloned()
+                .unwrap_or_default();
+            let filters = SymbolFilters::from_exchange_info(&symbol);
+            step(
+                "exchangeInfo",
+                Ok(format!(
+                    "price {:?} lot {:?} notional {:?}",
+                    filters.price.as_ref().map(|p| decimal_text(p.step)),
+                    filters.lot.as_ref().map(|l| decimal_text(l.step)),
+                    filters.notional.as_ref().map(|n| decimal_text(n.min))
+                )),
+            );
+            filters
+        }
+        Err(e) => {
+            step("exchangeInfo", Err(e.to_string()));
+            session.drain().await;
+            std::process::exit(1);
+        }
+    };
+
+    let mut price_params = Map::new();
+    price_params.insert("symbol".into(), json!(args.symbol));
+    let last = match session
+        .call("ticker.price", price_params, Security::Public)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| {
+            dec(r.get("price")).ok_or_else(|| "ticker.price without price".to_string())
+        }) {
+        Ok(price) => {
+            step("ticker.price", Ok(decimal_text(price)));
+            price
+        }
+        Err(why) => {
+            step("ticker.price", Err(why));
+            session.drain().await;
+            std::process::exit(1);
+        }
+    };
+
+    let tick = filters
+        .price
+        .as_ref()
+        .map(|p| p.step)
+        .unwrap_or(Decimal::ZERO);
+    let lot_step = filters
+        .lot
+        .as_ref()
+        .map(|l| l.step)
+        .unwrap_or(Decimal::ZERO);
+    let min_qty = filters.lot.as_ref().map(|l| l.min).unwrap_or(Decimal::ZERO);
+    let min_notional = filters
+        .notional
+        .as_ref()
+        .map(|n| n.min)
+        .unwrap_or(Decimal::ZERO);
+    let price = floor_to(last * Decimal::from_str("0.5").unwrap(), tick);
+    let needed = if price.is_zero() {
+        min_qty
+    } else {
+        min_notional * Decimal::from_str("1.1").unwrap() / price
+    };
+    let quantity = ceil_to(needed.max(min_qty), lot_step);
+    let client_order_id = format!("smoke{}", session.venue_time_ms() % 1_000_000_000);
+    let order = NewOrder::limit(
+        args.symbol.clone(),
+        Side::Buy,
+        quantity,
+        price,
+        TimeInForce::Gtc,
+    )
+    .with_client_order_id(client_order_id.clone());
+    println!(
+        "order LIMIT BUY {} {} at {} (client id {client_order_id})",
+        args.symbol,
+        decimal_text(quantity),
+        decimal_text(price)
+    );
+
+    all_ok &= step(
+        "filters",
+        filters
+            .check(&order, Some(last))
+            .map(|_| "passed".to_string())
+            .map_err(|v| v.to_string()),
+    );
+    all_ok &= step(
+        "order.test",
+        session
+            .test_order(&order)
+            .await
+            .map(|_| "accepted".to_string())
+            .map_err(|e| e.to_string()),
+    );
+    if !all_ok {
+        session.drain().await;
+        std::process::exit(1);
+    }
+
+    let placed = session
+        .place_order(&order, Some(&filters), Some(last))
+        .await;
+    let order_id = match &placed {
+        Ok(report) => {
+            step(
+                "order.place",
+                Ok(format!(
+                    "orderId {} status {:?}",
+                    report.order_id, report.status
+                )),
+            );
+            Some(report.order_id)
+        }
+        Err(e) => {
+            step("order.place", Err(e.to_string()));
+            None
+        }
+    };
+    all_ok &= order_id.is_some();
+
+    if order_id.is_some() {
+        all_ok &= step(
+            "executionReport NEW",
+            wait_for_report(&mut events, &client_order_id, ExecutionType::New)
+                .await
+                .map(|status| format!("{status:?}")),
+        );
+        all_ok &= step(
+            "order.cancel",
+            session
+                .cancel_order(&CancelOrder::new(
+                    args.symbol.clone(),
+                    OrderRef::ClientId(client_order_id.clone()),
+                ))
+                .await
+                .map(|report| format!("status {:?}", report.status))
+                .map_err(|e| e.to_string()),
+        );
+        all_ok &= step(
+            "executionReport CANCELED",
+            wait_for_report(&mut events, &client_order_id, ExecutionType::Canceled)
+                .await
+                .map(|status| format!("{status:?}")),
+        );
+        all_ok &= step(
+            "openOrders.status",
+            session
+                .open_orders(Some(&args.symbol))
+                .await
+                .map(|open| {
+                    let ours = open
+                        .iter()
+                        .filter(|o| o.client_order_id == client_order_id)
+                        .count();
+                    format!("{} open, {ours} ours", open.len())
+                })
+                .map_err(|e| e.to_string()),
+        );
+    }
+
+    all_ok &= step(
+        "session.logout",
+        session
+            .logout()
+            .await
+            .map(|_| "done".to_string())
+            .map_err(|e| e.to_string()),
+    );
+    let exit = session.drain().await;
+    println!("drain {exit}");
+    println!(
+        "{}",
+        if all_ok {
+            "RESULT success"
+        } else {
+            "RESULT failure"
+        }
+    );
+    std::process::exit(if all_ok { 0 } else { 1 });
+}

@@ -34,6 +34,11 @@ path = "examples/capture_grpc.rs"
 required-features = ["grpc"]
 
 [[example]]
+name = "private_smoke"
+path = "examples/private_smoke.rs"
+required-features = ["private"]
+
+[[example]]
 name = "framework_live"
 path = "examples/framework_live/framework_live.rs"
 
