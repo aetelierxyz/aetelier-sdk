@@ -75,6 +75,7 @@ parquet = [
   "aetelier-io/connect",
   "aetelier-io/parquet"
 ]
+private = ["aetelier-connect/private"]
 
 [lints]
 workspace = true

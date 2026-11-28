@@ -27,6 +27,8 @@ pub mod feed;
 pub mod grpc;
 pub mod model;
 pub mod onchain;
+#[cfg(feature = "private")]
+pub mod private;
 pub mod protocol;
 pub mod reconcile;
 pub mod registry;

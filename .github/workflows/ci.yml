@@ -55,8 +55,8 @@ jobs:
       - name: cargo clippy (parquet-gated, workspace, blocking)
         run: cargo clippy --locked --workspace --all-targets --features aetelier-sdk/parquet -- -D warnings
 
-      - name: cargo clippy (parquet + grpc, workspace, blocking)
-        run: cargo clippy --locked --workspace --all-targets --features aetelier-sdk/parquet,aetelier-sdk/grpc -- -D warnings
+      - name: cargo clippy (parquet + grpc + private, workspace, blocking)
+        run: cargo clippy --locked --workspace --all-targets --features aetelier-sdk/parquet,aetelier-sdk/grpc,aetelier-sdk/private -- -D warnings
 
       - name: cargo nextest (unit + integration)
         run: cargo nextest run --locked --workspace
@@ -64,8 +64,8 @@ jobs:
       - name: cargo nextest (parquet-gated suites, workspace)
         run: cargo nextest run --locked --workspace --features aetelier-sdk/parquet
 
-      - name: cargo nextest (parquet + grpc suites, workspace)
-        run: cargo nextest run --locked --workspace --features aetelier-sdk/parquet,aetelier-sdk/grpc
+      - name: cargo nextest (parquet + grpc + private suites, workspace)
+        run: cargo nextest run --locked --workspace --features aetelier-sdk/parquet,aetelier-sdk/grpc,aetelier-sdk/private
 
       - name: cargo test (doc tests)
         run: cargo test --locked --workspace --doc
@@ -117,8 +117,8 @@ jobs:
       - name: cargo nextest (parquet-gated suites, workspace)
         run: cargo nextest run --locked --workspace --features aetelier-sdk/parquet
 
-      - name: cargo nextest (parquet + grpc suites, workspace)
-        run: cargo nextest run --locked --workspace --features aetelier-sdk/parquet,aetelier-sdk/grpc
+      - name: cargo nextest (parquet + grpc + private suites, workspace)
+        run: cargo nextest run --locked --workspace --features aetelier-sdk/parquet,aetelier-sdk/grpc,aetelier-sdk/private
 
   features:
     name: per-crate feature matrix
