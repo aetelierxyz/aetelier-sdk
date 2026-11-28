@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::api::{ApiDecoder, ApiError, ApiEvent, ApiFrame, ApiHooks, ApiResponse};
+use super::budget::{Admission, RequestBudget, WindowUsage, method_cost};
 use super::request::{
     AccountSnapshot, AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome,
     NewOrder, OrderRef, OrderReport, ParseError, RequestError, SymbolFilters, TradeFill,
@@ -21,8 +22,10 @@ use crate::clients::reconnect::{ReconnectAction, ReconnectPolicy};
 use crate::framework::budget::SourceMetrics;
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::transport::WssTransport;
+use crate::framework::venue_http::{RetryClass, penalty_gate};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_VENUE: &str = "binance";
 const OUTBOUND_DEPTH: usize = 64;
 const FRAME_DEPTH: usize = 256;
 
@@ -112,6 +115,7 @@ impl From<ParseError> for OrderFailure {
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub endpoint: String,
+    pub venue: String,
     pub request_timeout: Duration,
     pub recv_window_ms: Option<u64>,
 }
@@ -120,6 +124,7 @@ impl SessionConfig {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
+            venue: DEFAULT_VENUE.to_string(),
             request_timeout: REQUEST_TIMEOUT,
             recv_window_ms: None,
         }
@@ -141,6 +146,7 @@ struct Inner {
     pending: Pending,
     state: Mutex<SessionState>,
     desired: Mutex<Desired>,
+    budget: Mutex<RequestBudget>,
     clock_offset_ms: AtomicI64,
     next_id: AtomicU64,
     generation: AtomicU64,
@@ -190,6 +196,18 @@ impl Inner {
                 params.insert("signature".into(), json!(signature));
             }
         }
+        let cost = method_cost(method, &params);
+        penalty_gate(&self.config.venue).wait().await;
+        loop {
+            let admission = lock(&self.budget).admit(&cost, self.venue_time_ms());
+            match admission {
+                Admission::Now => break,
+                Admission::Wait(delay) => tokio::time::sleep(delay).await,
+            }
+        }
+        if self.state() == SessionState::Disconnected {
+            return Err(ApiFailure::Disconnected);
+        }
         let id = format!(
             "{}-{}",
             self.id_prefix,
@@ -199,6 +217,7 @@ impl Inner {
         lock(&self.pending).insert(id.clone(), tx);
         let frame = json!({ "id": id, "method": method, "params": params });
         let outbound = lock(&self.outbound).clone();
+        lock(&self.budget).charge(&cost, self.venue_time_ms());
         if outbound
             .send(Message::Text(frame.to_string().into()))
             .await
@@ -208,7 +227,10 @@ impl Inner {
             return Err(ApiFailure::Disconnected);
         }
         match tokio::time::timeout(self.config.request_timeout, rx).await {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(response)) => {
+                self.account_for(&response);
+                Ok(response)
+            }
             Ok(Err(_)) => Err(ApiFailure::Unknown {
                 method: method.to_string(),
             }),
@@ -219,6 +241,26 @@ impl Inner {
                 })
             }
         }
+    }
+
+    fn account_for(&self, response: &ApiResponse) {
+        let now = self.venue_time_ms();
+        if !response.rate_limits.is_empty() {
+            lock(&self.budget).observe(&response.rate_limits, now);
+        }
+        if let Some(error) = &response.error
+            && error.class() == RetryClass::Penalized
+            && let Some(retry_after_ms) = error.retry_after_ms
+        {
+            let wait = retry_after_ms.saturating_sub(now);
+            if wait > 0 {
+                penalty_gate(&self.config.venue).penalize(Duration::from_millis(wait));
+            }
+        }
+    }
+
+    fn budget_usage(&self) -> Vec<WindowUsage> {
+        lock(&self.budget).snapshot(self.venue_time_ms())
     }
 
     async fn call(
@@ -412,6 +454,7 @@ impl ApiSession {
             pending: Mutex::default(),
             state: Mutex::new(SessionState::Disconnected),
             desired: Mutex::default(),
+            budget: Mutex::default(),
             clock_offset_ms: AtomicI64::new(0),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
@@ -439,6 +482,27 @@ impl ApiSession {
 
     pub fn reconnects(&self) -> u64 {
         self.inner.reconnects.load(Ordering::Relaxed)
+    }
+
+    pub fn budget(&self) -> Vec<WindowUsage> {
+        self.inner.budget_usage()
+    }
+
+    pub async fn declare_limits(
+        &self,
+        symbol: Option<&str>,
+    ) -> Result<Vec<WindowUsage>, ApiFailure> {
+        let mut params = Map::new();
+        if let Some(symbol) = symbol {
+            params.insert("symbol".into(), json!(symbol));
+        }
+        let info = self.call("exchangeInfo", params, Security::Public).await?;
+        let limits: Vec<super::api::RateLimit> = info
+            .get("rateLimits")
+            .and_then(|r| serde_json::from_value(r.clone()).ok())
+            .unwrap_or_default();
+        lock(&self.inner.budget).declare(&limits);
+        Ok(self.budget())
     }
 
     pub fn clock_offset_ms(&self) -> i64 {
@@ -783,6 +847,7 @@ mod tests {
                     counters.connections.fetch_add(1, Ordering::Relaxed);
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let mut logged_on = false;
+                    let mut orders_seen: u64 = 0;
                     while let Some(Ok(message)) = ws.next().await {
                         let Message::Text(text) = message else {
                             continue;
@@ -847,16 +912,50 @@ mod tests {
                                 if params["symbol"] == "SILENT" {
                                     continue;
                                 }
-                                if logged_on && params.get("signature").is_some() {
+                                if params["symbol"] == "BUSY" {
+                                    json!({
+                                        "id": id,
+                                        "status": 429,
+                                        "error": {
+                                            "code": -1003,
+                                            "msg": "Too many requests",
+                                            "data": { "serverTime": now_ms(), "retryAfter": now_ms() + 400 }
+                                        }
+                                    })
+                                    .to_string()
+                                } else if logged_on && params.get("signature").is_some() {
                                     rejection(&id, 400, -1104, "signature after logon")
                                 } else if !logged_on && !signed {
                                     rejection(&id, 400, -1002, "unauthorized")
                                 } else if params.get("timestamp").is_none() {
                                     rejection(&id, 400, -1102, "timestamp missing")
                                 } else {
-                                    reply(&id, report(&params, 1, "NEW", "0.00000000"))
+                                    orders_seen += 1;
+                                    json!({
+                                        "id": id,
+                                        "status": 200,
+                                        "result": report(&params, 1, "NEW", "0.00000000"),
+                                        "rateLimits": [
+                                            { "rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 6000, "count": 5 },
+                                            { "rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 50, "count": orders_seen },
+                                            { "rateLimitType": "ORDERS", "interval": "DAY", "intervalNum": 1, "limit": 160000, "count": orders_seen }
+                                        ]
+                                    })
+                                    .to_string()
                                 }
                             }
+                            "exchangeInfo" => reply(
+                                &id,
+                                json!({
+                                    "rateLimits": [
+                                        { "rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 6000 },
+                                        { "rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 50 },
+                                        { "rateLimitType": "ORDERS", "interval": "DAY", "intervalNum": 1, "limit": 160000 },
+                                        { "rateLimitType": "RAW_REQUESTS", "interval": "MINUTE", "intervalNum": 5, "limit": 61000 }
+                                    ],
+                                    "symbols": [{ "symbol": params["symbols"][0], "filters": [] }]
+                                }),
+                            ),
                             "order.cancel" => {
                                 let order_id = params
                                     .get("orderId")
@@ -1255,6 +1354,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(signed["status"], "NEW");
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn the_budget_follows_venue_counts_and_a_429_arms_the_gate() {
+        use crate::framework::private::budget::LimitKind;
+
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.venue = format!("budget-test-{}", now_ms());
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config.clone(), ed25519_material());
+        session.logon().await.unwrap();
+
+        let declared = session.declare_limits(Some("BTCUSDT")).await.unwrap();
+        assert_eq!(declared.len(), 4);
+        assert!(
+            declared
+                .iter()
+                .all(|w| w.used == 0 || w.key.kind == LimitKind::RequestWeight)
+        );
+
+        session
+            .call("order.place", order_params("BTCUSDT"), Security::Signed)
+            .await
+            .unwrap();
+        let usage = session.budget();
+        let orders = usage
+            .iter()
+            .find(|w| w.key.kind == LimitKind::Orders && w.limit == 50)
+            .unwrap();
+        assert_eq!(orders.used, 1, "the venue's own count is the truth");
+        let weight = usage
+            .iter()
+            .find(|w| w.key.kind == LimitKind::RequestWeight)
+            .unwrap();
+        assert_eq!(weight.used, 5);
+
+        let busy = session
+            .call("order.place", order_params("BUSY"), Security::Signed)
+            .await
+            .unwrap_err();
+        let ApiFailure::Rejected(error) = busy else {
+            panic!("expected a 429 rejection, got {busy:?}");
+        };
+        assert_eq!(error.code, Some(-1003));
+        assert!(penalty_gate(&config.venue).remaining().is_some());
+
+        let started = tokio::time::Instant::now();
+        session.status().await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "the next request must wait for the venue's retryAfter"
+        );
         session.drain().await;
     }
 
