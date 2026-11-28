@@ -16,7 +16,8 @@ use super::request::{
     NewOrder, OrderRef, OrderReport, ParseError, RequestError, SymbolFilters, TradeFill,
 };
 use super::sign::{KeyKind, KeyMaterial, canonical_ws_payload};
-use crate::clients::disconnect::WssExitReason;
+use crate::clients::disconnect::{DisconnectReason, WssExitReason};
+use crate::clients::reconnect::{ReconnectAction, ReconnectPolicy};
 use crate::framework::budget::SourceMetrics;
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::transport::WssTransport;
@@ -125,112 +126,47 @@ impl SessionConfig {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<ApiResponse>>>>;
+type Pending = Mutex<HashMap<String, oneshot::Sender<ApiResponse>>>;
 
-pub struct ApiSession {
+#[derive(Debug, Clone, Default)]
+struct Desired {
+    logged_on: bool,
+    subscription: Option<Option<Value>>,
+}
+
+struct Inner {
     material: Arc<KeyMaterial>,
     config: SessionConfig,
-    outbound: mpsc::Sender<Message>,
+    outbound: Mutex<mpsc::Sender<Message>>,
     pending: Pending,
-    state: Arc<Mutex<SessionState>>,
+    state: Mutex<SessionState>,
+    desired: Mutex<Desired>,
     clock_offset_ms: AtomicI64,
     next_id: AtomicU64,
-    shutdown: watch::Sender<bool>,
-    transport: Mutex<Option<JoinHandle<WssExitReason>>>,
+    generation: AtomicU64,
+    reconnects: AtomicU64,
     id_prefix: String,
 }
 
-impl fmt::Debug for ApiSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApiSession")
-            .field("endpoint", &self.config.endpoint)
-            .field("state", &self.state())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ApiSession {
-    pub fn connect(
-        config: SessionConfig,
-        material: KeyMaterial,
-    ) -> (Self, mpsc::Receiver<ApiEvent>) {
-        let (out_tx, out_rx) = mpsc::channel(OUTBOUND_DEPTH);
-        let (frame_tx, mut frame_rx) = mpsc::channel::<(ApiFrame, u64)>(FRAME_DEPTH);
-        let (event_tx, event_rx) = mpsc::channel(FRAME_DEPTH);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let pending: Pending = Arc::default();
-        let state = Arc::new(Mutex::new(SessionState::Connected));
-
-        let transport = WssTransport::<ApiHooks, ApiDecoder>::new(
-            Arc::new(ApiHooks {
-                endpoint: config.endpoint.clone(),
-            }),
-            Vec::new(),
-            DeclaredSet::default(),
-        )
-        .with_outbound(out_rx);
-        let handle = tokio::spawn(transport.run(
-            frame_tx,
-            Arc::new(AtomicU64::new(0)),
-            SourceMetrics::default(),
-            Some(shutdown_rx),
-        ));
-
-        let router_pending = pending.clone();
-        let router_state = state.clone();
-        tokio::spawn(async move {
-            while let Some((frame, _receipt_us)) = frame_rx.recv().await {
-                match frame {
-                    ApiFrame::Response(resp) => {
-                        let waiter = lock(&router_pending).remove(&resp.id);
-                        if let Some(waiter) = waiter {
-                            let _ = waiter.send(resp);
-                        }
-                    }
-                    ApiFrame::Event(event) => {
-                        if event_tx.send(event).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            *lock(&router_state) = SessionState::Disconnected;
-            lock(&router_pending).clear();
-        });
-
-        let session = Self {
-            material: Arc::new(material),
-            config,
-            outbound: out_tx,
-            pending,
-            state,
-            clock_offset_ms: AtomicI64::new(0),
-            next_id: AtomicU64::new(1),
-            shutdown: shutdown_tx,
-            transport: Mutex::new(Some(handle)),
-            id_prefix: format!("s{:x}", now_ms() & 0xff_ffff),
-        };
-        (session, event_rx)
-    }
-
-    pub fn state(&self) -> SessionState {
+impl Inner {
+    fn state(&self) -> SessionState {
         *lock(&self.state)
-    }
-
-    pub fn clock_offset_ms(&self) -> i64 {
-        self.clock_offset_ms.load(Ordering::Relaxed)
-    }
-
-    pub fn venue_time_ms(&self) -> u64 {
-        let adjusted = now_ms() as i64 + self.clock_offset_ms();
-        u64::try_from(adjusted).unwrap_or(0)
     }
 
     fn set_state(&self, next: SessionState) {
         *lock(&self.state) = next;
     }
 
-    pub async fn request(
+    fn venue_time_ms(&self) -> u64 {
+        let adjusted = now_ms() as i64 + self.clock_offset_ms.load(Ordering::Relaxed);
+        u64::try_from(adjusted).unwrap_or(0)
+    }
+
+    fn fail_pending(&self) {
+        lock(&self.pending).clear();
+    }
+
+    async fn request(
         &self,
         method: &str,
         mut params: Map<String, Value>,
@@ -262,8 +198,8 @@ impl ApiSession {
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id.clone(), tx);
         let frame = json!({ "id": id, "method": method, "params": params });
-        if self
-            .outbound
+        let outbound = lock(&self.outbound).clone();
+        if outbound
             .send(Message::Text(frame.to_string().into()))
             .await
             .is_err()
@@ -285,7 +221,7 @@ impl ApiSession {
         }
     }
 
-    pub async fn call(
+    async fn call(
         &self,
         method: &str,
         params: Map<String, Value>,
@@ -297,20 +233,7 @@ impl ApiSession {
             .map_err(ApiFailure::Rejected)
     }
 
-    pub async fn sync_clock(&self) -> Result<i64, ApiFailure> {
-        let before = now_ms() as i64;
-        let result = self.call("time", Map::new(), Security::Public).await?;
-        let after = now_ms() as i64;
-        let server = result
-            .get("serverTime")
-            .and_then(|t| t.as_i64())
-            .ok_or_else(|| ApiFailure::Malformed("time.serverTime".into()))?;
-        let offset = server - (before + after) / 2;
-        self.clock_offset_ms.store(offset, Ordering::Relaxed);
-        Ok(offset)
-    }
-
-    pub async fn logon(&self) -> Result<Value, ApiFailure> {
+    async fn do_logon(&self) -> Result<Value, ApiFailure> {
         let have = self.material.signer.kind();
         if have != KeyKind::Ed25519 {
             return Err(ApiFailure::WrongKeyKind {
@@ -321,32 +244,13 @@ impl ApiSession {
         let result = self
             .call("session.logon", Map::new(), Security::Signed)
             .await?;
-        self.set_state(SessionState::LoggedOn);
-        Ok(result)
-    }
-
-    pub async fn status(&self) -> Result<Value, ApiFailure> {
-        self.call("session.status", Map::new(), Security::Public)
-            .await
-    }
-
-    pub async fn logout(&self) -> Result<Value, ApiFailure> {
-        let result = self
-            .call("session.logout", Map::new(), Security::Public)
-            .await?;
-        if matches!(
-            self.state(),
-            SessionState::LoggedOn | SessionState::Subscribed
-        ) {
-            self.set_state(SessionState::Connected);
+        if self.state() == SessionState::Connected {
+            self.set_state(SessionState::LoggedOn);
         }
         Ok(result)
     }
 
-    pub async fn subscribe_events(
-        &self,
-        filter: Option<Value>,
-    ) -> Result<u64, ApiFailure> {
+    async fn do_subscribe(&self, filter: Option<Value>) -> Result<u64, ApiFailure> {
         if !matches!(
             self.state(),
             SessionState::LoggedOn | SessionState::Subscribed
@@ -370,6 +274,250 @@ impl ApiSession {
         Ok(id)
     }
 
+    async fn restore_desired(&self) {
+        let desired = lock(&self.desired).clone();
+        if desired.logged_on && self.do_logon().await.is_err() {
+            return;
+        }
+        if let Some(filter) = desired.subscription {
+            let _ = self.do_subscribe(filter).await;
+        }
+    }
+}
+
+pub struct ApiSession {
+    inner: Arc<Inner>,
+    shutdown: watch::Sender<bool>,
+    supervisor: Mutex<Option<JoinHandle<WssExitReason>>>,
+}
+
+impl fmt::Debug for ApiSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiSession")
+            .field("endpoint", &self.inner.config.endpoint)
+            .field("state", &self.state())
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+    }
+}
+
+async fn supervise(
+    inner: Arc<Inner>,
+    mut shutdown: watch::Receiver<bool>,
+    events: mpsc::Sender<ApiEvent>,
+    first_outbound: mpsc::Receiver<Message>,
+) -> WssExitReason {
+    let mut policy = ReconnectPolicy::builder().build();
+    let mut first_outbound = Some(first_outbound);
+    loop {
+        let out_rx = match first_outbound.take() {
+            Some(rx) => rx,
+            None => {
+                let (out_tx, out_rx) = mpsc::channel(OUTBOUND_DEPTH);
+                *lock(&inner.outbound) = out_tx;
+                out_rx
+            }
+        };
+        let (frame_tx, mut frame_rx) = mpsc::channel::<(ApiFrame, u64)>(FRAME_DEPTH);
+        let transport = WssTransport::<ApiHooks, ApiDecoder>::new(
+            Arc::new(ApiHooks {
+                endpoint: inner.config.endpoint.clone(),
+            }),
+            Vec::new(),
+            DeclaredSet::default(),
+        )
+        .with_outbound(out_rx);
+        let handle = tokio::spawn(transport.run(
+            frame_tx,
+            Arc::new(AtomicU64::new(0)),
+            SourceMetrics::default(),
+            Some(shutdown.clone()),
+        ));
+        inner.generation.fetch_add(1, Ordering::Relaxed);
+        inner.set_state(SessionState::Connected);
+        let restoring = Arc::clone(&inner);
+        let restore = tokio::spawn(async move { restoring.restore_desired().await });
+
+        let mut connected_seen = false;
+        while let Some((frame, _receipt_us)) = frame_rx.recv().await {
+            if !connected_seen {
+                connected_seen = true;
+                policy.on_connected();
+            }
+            match frame {
+                ApiFrame::Response(resp) => {
+                    policy.on_message_received();
+                    let waiter = lock(&inner.pending).remove(&resp.id);
+                    if let Some(waiter) = waiter {
+                        let _ = waiter.send(resp);
+                    }
+                }
+                ApiFrame::Event(event) => {
+                    if events.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        restore.abort();
+        let exit = match handle.await {
+            Ok(exit) => exit,
+            Err(_) => WssExitReason::ConnectionFailed("transport task failed".into()),
+        };
+        inner.set_state(SessionState::Disconnected);
+        inner.fail_pending();
+        if *shutdown.borrow() {
+            return exit;
+        }
+        inner.reconnects.fetch_add(1, Ordering::Relaxed);
+        let reason = DisconnectReason::from(exit);
+        let stop = match policy.next_action(&reason) {
+            ReconnectAction::RetryImmediately => false,
+            ReconnectAction::RetryAfter(delay) => {
+                wait_or_shutdown(delay, &mut shutdown).await
+            }
+            ReconnectAction::CircuitOpen { until } => {
+                let delay = until.saturating_duration_since(tokio::time::Instant::now());
+                wait_or_shutdown(delay, &mut shutdown).await
+            }
+            ReconnectAction::GiveUp { reason } => {
+                return WssExitReason::ConnectionFailed(reason);
+            }
+        };
+        if stop {
+            return WssExitReason::StreamEnded;
+        }
+    }
+}
+
+impl ApiSession {
+    pub fn connect(
+        config: SessionConfig,
+        material: KeyMaterial,
+    ) -> (Self, mpsc::Receiver<ApiEvent>) {
+        let (event_tx, event_rx) = mpsc::channel(FRAME_DEPTH);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (out_tx, out_rx) = mpsc::channel(OUTBOUND_DEPTH);
+        let inner = Arc::new(Inner {
+            material: Arc::new(material),
+            config,
+            outbound: Mutex::new(out_tx),
+            pending: Mutex::default(),
+            state: Mutex::new(SessionState::Disconnected),
+            desired: Mutex::default(),
+            clock_offset_ms: AtomicI64::new(0),
+            next_id: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            id_prefix: format!("s{:x}", now_ms() & 0xff_ffff),
+        });
+        inner.set_state(SessionState::Connected);
+        let supervisor =
+            tokio::spawn(supervise(Arc::clone(&inner), shutdown_rx, event_tx, out_rx));
+        let session = Self {
+            inner,
+            shutdown: shutdown_tx,
+            supervisor: Mutex::new(Some(supervisor)),
+        };
+        (session, event_rx)
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.inner.state()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn reconnects(&self) -> u64 {
+        self.inner.reconnects.load(Ordering::Relaxed)
+    }
+
+    pub fn clock_offset_ms(&self) -> i64 {
+        self.inner.clock_offset_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn venue_time_ms(&self) -> u64 {
+        self.inner.venue_time_ms()
+    }
+
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Map<String, Value>,
+        security: Security,
+    ) -> Result<ApiResponse, ApiFailure> {
+        self.inner.request(method, params, security).await
+    }
+
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Map<String, Value>,
+        security: Security,
+    ) -> Result<Value, ApiFailure> {
+        self.inner.call(method, params, security).await
+    }
+
+    pub async fn sync_clock(&self) -> Result<i64, ApiFailure> {
+        let before = now_ms() as i64;
+        let result = self.call("time", Map::new(), Security::Public).await?;
+        let after = now_ms() as i64;
+        let server = result
+            .get("serverTime")
+            .and_then(|t| t.as_i64())
+            .ok_or_else(|| ApiFailure::Malformed("time.serverTime".into()))?;
+        let offset = server - (before + after) / 2;
+        self.inner.clock_offset_ms.store(offset, Ordering::Relaxed);
+        Ok(offset)
+    }
+
+    pub async fn logon(&self) -> Result<Value, ApiFailure> {
+        let result = self.inner.do_logon().await?;
+        lock(&self.inner.desired).logged_on = true;
+        Ok(result)
+    }
+
+    pub async fn status(&self) -> Result<Value, ApiFailure> {
+        self.call("session.status", Map::new(), Security::Public)
+            .await
+    }
+
+    pub async fn logout(&self) -> Result<Value, ApiFailure> {
+        let result = self
+            .call("session.logout", Map::new(), Security::Public)
+            .await?;
+        {
+            let mut desired = lock(&self.inner.desired);
+            desired.logged_on = false;
+            desired.subscription = None;
+        }
+        if matches!(
+            self.state(),
+            SessionState::LoggedOn | SessionState::Subscribed
+        ) {
+            self.inner.set_state(SessionState::Connected);
+        }
+        Ok(result)
+    }
+
+    pub async fn subscribe_events(
+        &self,
+        filter: Option<Value>,
+    ) -> Result<u64, ApiFailure> {
+        let id = self.inner.do_subscribe(filter.clone()).await?;
+        lock(&self.inner.desired).subscription = Some(filter);
+        Ok(id)
+    }
+
     pub async fn unsubscribe_events(
         &self,
         subscription_id: Option<u64>,
@@ -380,22 +528,25 @@ impl ApiSession {
         }
         self.call("userDataStream.unsubscribe", params, Security::Public)
             .await?;
+        lock(&self.inner.desired).subscription = None;
         if self.state() == SessionState::Subscribed {
-            self.set_state(SessionState::LoggedOn);
+            self.inner.set_state(SessionState::LoggedOn);
         }
         Ok(())
     }
 
     pub async fn drain(self) -> WssExitReason {
-        self.set_state(SessionState::Draining);
+        self.inner.set_state(SessionState::Draining);
         let _ = self.shutdown.send(true);
-        let handle = lock(&self.transport).take();
+        let handle = lock(&self.supervisor).take();
         let Some(handle) = handle else {
             return WssExitReason::StreamEnded;
         };
-        match tokio::time::timeout(self.config.request_timeout, handle).await {
+        match tokio::time::timeout(self.inner.config.request_timeout, handle).await {
             Ok(Ok(exit)) => exit,
-            Ok(Err(_)) => WssExitReason::ConnectionFailed("transport task failed".into()),
+            Ok(Err(_)) => {
+                WssExitReason::ConnectionFailed("supervisor task failed".into())
+            }
             Err(_) => WssExitReason::ConnectionFailed("drain timed out".into()),
         }
     }
@@ -564,8 +715,16 @@ mod tests {
     use super::*;
     use crate::framework::private::sign::{ApiKey, Ed25519Signer, HmacSigner, Signer};
     use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::AtomicUsize;
 
     const SEED: [u8; 32] = [7u8; 32];
+
+    #[derive(Default)]
+    struct Counters {
+        connections: AtomicUsize,
+        logons: AtomicUsize,
+        subscriptions: AtomicUsize,
+    }
 
     fn ed25519_material() -> KeyMaterial {
         KeyMaterial {
@@ -606,14 +765,22 @@ mod tests {
     }
 
     async fn mock_ws_api() -> String {
+        mock_ws_api_counted().await.0
+    }
+
+    async fn mock_ws_api_counted() -> (String, Arc<Counters>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let counters = Arc::new(Counters::default());
+        let served = Arc::clone(&counters);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                let counters = Arc::clone(&served);
                 tokio::spawn(async move {
+                    counters.connections.fetch_add(1, Ordering::Relaxed);
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let mut logged_on = false;
                     while let Some(Ok(message)) = ws.next().await {
@@ -631,11 +798,13 @@ mod tests {
                             "time" => {
                                 reply(&id, json!({ "serverTime": now_ms() + 5_000 }))
                             }
+                            "disconnect.me" => break,
                             "session.logon" => {
                                 if !signed {
                                     rejection(&id, 400, -1102, "signature missing")
                                 } else {
                                     logged_on = true;
+                                    counters.logons.fetch_add(1, Ordering::Relaxed);
                                     reply(
                                         &id,
                                         json!({
@@ -661,6 +830,9 @@ mod tests {
                                 if !logged_on {
                                     rejection(&id, 400, -1002, "unauthorized")
                                 } else {
+                                    counters
+                                        .subscriptions
+                                        .fetch_add(1, Ordering::Relaxed);
                                     let ack = reply(&id, json!({ "subscriptionId": 0 }));
                                     ws.send(Message::Text(ack.into())).await.unwrap();
                                     json!({
@@ -670,6 +842,7 @@ mod tests {
                                     .to_string()
                                 }
                             }
+                            "userDataStream.unsubscribe" => reply(&id, json!({})),
                             "order.place" => {
                                 if params["symbol"] == "SILENT" {
                                     continue;
@@ -781,7 +954,7 @@ mod tests {
                 });
             }
         });
-        format!("ws://{addr}")
+        (format!("ws://{addr}"), counters)
     }
 
     fn order_params(symbol: &str) -> Map<String, Value> {
@@ -796,6 +969,17 @@ mod tests {
         params
     }
 
+    async fn wait_until(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < deadline {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        condition()
+    }
+
     #[tokio::test]
     async fn a_session_syncs_logs_on_subscribes_and_drains() {
         let endpoint = mock_ws_api().await;
@@ -805,6 +989,7 @@ mod tests {
 
         let offset = session.sync_clock().await.unwrap();
         assert!((4_000..=6_000).contains(&offset), "offset {offset}");
+        assert_eq!(session.generation(), 1);
 
         assert_eq!(session.status().await.unwrap()["apiKey"], Value::Null);
 
@@ -993,6 +1178,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_socket_reconnects_and_restores_logon_and_subscription() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(400);
+        let (session, mut events) = ApiSession::connect(config, ed25519_material());
+
+        session.logon().await.unwrap();
+        session.subscribe_events(None).await.unwrap();
+        assert_eq!(session.generation(), 1);
+        assert_eq!(session.state(), SessionState::Subscribed);
+        let first = events.recv().await.unwrap();
+        assert_eq!(first.event["e"], "outboundAccountPosition");
+
+        let dropped = session
+            .call("disconnect.me", Map::new(), Security::Public)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                dropped,
+                ApiFailure::Unknown { .. } | ApiFailure::Disconnected
+            ),
+            "unexpected failure {dropped:?}"
+        );
+
+        let restored = wait_until(Duration::from_secs(8), || {
+            session.generation() >= 2 && session.state() == SessionState::Subscribed
+        })
+        .await;
+        assert!(
+            restored,
+            "state {:?} generation {}",
+            session.state(),
+            session.generation()
+        );
+        assert!(session.reconnects() >= 1);
+        assert_eq!(counters.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.logons.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.subscriptions.load(Ordering::Relaxed), 2);
+
+        let second = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.event["e"], "outboundAccountPosition");
+        assert_eq!(session.status().await.unwrap()["apiKey"], "test-key");
+
+        session.logout().await.unwrap();
+        session.drain().await;
+    }
+
+    #[tokio::test]
     async fn an_hmac_key_cannot_log_on_and_subscribe_needs_a_logon() {
         let endpoint = mock_ws_api().await;
         let material = KeyMaterial {
@@ -1022,7 +1259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_socket_fails_pending_requests_and_disconnects() {
+    async fn a_lost_socket_fails_pending_requests_and_keeps_retrying() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1042,11 +1279,13 @@ mod tests {
             ),
             "unexpected failure {failure:?}"
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(session.state(), SessionState::Disconnected);
-        assert_eq!(
-            session.status().await.unwrap_err(),
-            ApiFailure::Disconnected
+        let retried =
+            wait_until(Duration::from_secs(5), || session.reconnects() >= 1).await;
+        assert!(retried, "the supervisor must schedule a reconnect");
+        let exit = session.drain().await;
+        assert!(
+            !matches!(exit, WssExitReason::ConnectionFailed(ref why) if why == "drain timed out"),
+            "drain must stop a waiting supervisor: {exit:?}"
         );
     }
 }
