@@ -118,13 +118,23 @@ Its manifest sets `market_type = "onchain"`, `transport = "grpc"` with a `[colle
 
 `Protocol` is the pinned `yellowstone-grpc-proto` release; a rejected gRPC status names it alongside the server's version. `Stream` keeps no book. With `grpc`, the conformance matrix certifies `solana` on Yellowstone captures placed under `aetelier-connect/datasets/solana/` (finalized and confirmed windows, a quiet address, a forced reconnect, an unfiltered window); the captures are not distributed with the repository, and without them the stream kinds report not applicable: transaction decoding, slot assembly and reorder, duplicate suppression, the exact slot gap, the slot-driven grid, address match roles, failed-transaction inclusion and the `transactions.v1` record checks.
 
+## Private endpoints
+
+The `private` feature of `aetelier-connect` (`aetelier-sdk/private`, off by default) is a signed client library for a venue's private WebSocket API, first for Binance Spot: Ed25519 session logon or HMAC-SHA-256 per request, requests correlated by id, account-event subscription, typed orders, cancels, cancel-replace with both halves, amend, order and account queries, execution reports and an account state that trusts a balance only after a snapshot taken while subscribed. A symbol's filters are checked before a send, prices and quantities are exact decimals, an unanswered request is reported as an unknown outcome to be resolved by query, and a dropped socket is reconnected with the logon and subscription restored.
+
+Keys enter only through environment variables named in the configuration and are never printed. The library holds no keys and no orders; execution runs in your own process, and the hosted product at [aetelier.xyz](https://aetelier.xyz) places no orders and keeps no execution keys. One live check against the Spot Testnet, with your own Testnet key:
+
+```text
+BINANCE_TESTNET_API_KEY=<key> BINANCE_TESTNET_ED25519_KEY=<pem or path> cargo run -p aetelier-connect --example private_smoke --features private -- --symbol BTCUSDT
+```
+
 ## Data honesty
 
 The engine never fabricates: unknown trade sides are dropped and counted, never coerced; malformed rows are typed errors, never silent defaults; trade loss is counted exactly where venue sequences allow and labeled as an estimate where they do not; every recovered print carries its provenance (`origin: ws | rest`). Loss, gap, and recovery counters ride every collector as first-class metrics.
 
 ## Open core
 
-This repository is the open data layer of the Aetelier platform: everything needed to collect, verify, and persist market data on infrastructure you control. The managed orchestration, hosted dashboards, and billing services are a separate hosted product at [aetelier.xyz](https://aetelier.xyz).
+This repository is the open data layer of the Aetelier platform: everything needed to collect, verify, and persist market data on infrastructure you control, plus the `private` client library for your own execution. The managed orchestration, hosted dashboards, and billing services are a separate hosted product at [aetelier.xyz](https://aetelier.xyz); it hosts no execution keys and places no orders.
 
 ## Contributing
 

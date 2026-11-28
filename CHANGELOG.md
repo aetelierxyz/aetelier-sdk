@@ -10,6 +10,16 @@ entry is edited only to correct a factual error, never to restate its scope.
 
 - 2026-11-15 · `ci/release-github-hosted` (#31) — the `release` workflow runs on GitHub-hosted `ubuntu-24.04` runners, and a `workflow_dispatch` `tag` input builds an existing tag and attaches its binaries without moving the tag.
 
+### Added
+
+- Feature `private` on `aetelier-connect` (`aetelier-sdk/private`), off by default: `framework::private::sign` (`KeyEnv`, `KeyMaterial::from_env`, `HmacSigner`, `Ed25519Signer`, `canonical_ws_payload`), `framework::private::api` (`ApiHooks`, `ApiDecoder`, `ApiResponse`, `ApiError`, `RateLimit`), `framework::private::session` (`ApiSession`: supervised WebSocket API connection with `sync_clock`, `logon`, `status`, `logout`, `subscribe_events`, `unsubscribe_events`, `drain`, typed order and account calls, reconnect with restored logon and subscription), `framework::private::request` (`NewOrder`, `CancelOrder`, `CancelReplace`, `AmendKeepPriority`, `SymbolFilters`, `OrderReport`, `AccountSnapshot`, `TradeFill`, `CancelReplaceOutcome`) and `framework::private::status` (`AccountEvent`, `ExecutionReport`, `OwnOrder`, `AccountState`). First venue: Binance Spot.
+- `WssTransport::with_outbound`: an outbound frame channel for request/response venues.
+- `ControlAction::ShutdownAt` and `protocol::shutdown_notice`: a venue's in-band shutdown notice moves the socket's rotation deadline; `SourceMetricsSnapshot.server_shutdown_notices`.
+- `framework::venue_http`: `VenueHttpError` (status, venue code, message, `Retry-After`, `RetryClass`) as `ExchangeError::VenueHttp`, and a process-wide per-venue `PenaltyGate` honoured by the binance depth seed and the binance, bitso and coinbase trade-repair fetchers; error text carries no URL.
+- The `binance` profile declares the 24 h connection lifetime, so its sockets rotate before the venue closes them.
+- `atlas.rs` admits the plane code `EXE`.
+- Example `private_smoke` (`--features private`): one signed round trip on the Spot Testnet.
+
 ## v0.1.2 — 2026-11-12
 
 ### Promotions
