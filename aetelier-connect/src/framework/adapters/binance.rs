@@ -94,6 +94,10 @@ impl ProtocolHooks for BinanceHooks {
         }
     }
 
+    fn connection_lifetime(&self) -> Option<Duration> {
+        BINANCE_PROFILE.budget.connection_lifetime
+    }
+
     /// Binance answers `SUBSCRIBE` with `{"result":null,"id":1}` and rejects
     /// with `{"error":{"code":…,"msg":…},"id":…}`. Data frames carry an `"e"`
     /// event field and neither key, so the substring guard keeps the hot path
@@ -211,7 +215,7 @@ static BINANCE_PROFILE: ExchangeProfile = ExchangeProfile {
         max_streams_per_socket: Some(1024),
         subscribe_rate: Vec::new(),
         connect_attempt_rate: None,
-        connection_lifetime: None,
+        connection_lifetime: Some(Duration::from_secs(24 * 60 * 60)),
     },
     schema_version: 1,
     protocol_revision: "binance-spot-v3",
@@ -482,5 +486,13 @@ mod tests {
                 source: SnapshotSource::RestSnapshot,
             }
         ));
+    }
+
+    #[test]
+    fn the_connection_lifetime_reaches_the_transport_hook() {
+        assert_eq!(
+            BinanceHooks.connection_lifetime(),
+            Some(Duration::from_secs(24 * 60 * 60))
+        );
     }
 }
