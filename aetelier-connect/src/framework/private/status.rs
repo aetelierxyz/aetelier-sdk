@@ -1,0 +1,873 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use rust_decimal::Decimal;
+use serde_json::Value;
+
+use super::api::ApiEvent;
+use super::request::{
+    AccountSnapshot, CancelReplaceOutcome, HalfOutcome, NewOrder, OrderReport,
+    OrderStatus, Side, dec,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionType {
+    New,
+    Canceled,
+    Replaced,
+    Rejected,
+    Trade,
+    Expired,
+    TradePrevention,
+    Other(String),
+}
+
+impl ExecutionType {
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "NEW" => Self::New,
+            "CANCELED" => Self::Canceled,
+            "REPLACED" => Self::Replaced,
+            "REJECTED" => Self::Rejected,
+            "TRADE" => Self::Trade,
+            "EXPIRED" => Self::Expired,
+            "TRADE_PREVENTION" => Self::TradePrevention,
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionReport {
+    pub event_time: u64,
+    pub symbol: String,
+    pub client_order_id: String,
+    pub orig_client_order_id: Option<String>,
+    pub side: Option<Side>,
+    pub order_type: String,
+    pub time_in_force: String,
+    pub quantity: Decimal,
+    pub price: Decimal,
+    pub stop_price: Decimal,
+    pub execution_type: ExecutionType,
+    pub status: OrderStatus,
+    pub reject_reason: String,
+    pub order_id: u64,
+    pub last_qty: Decimal,
+    pub cumulative_qty: Decimal,
+    pub last_price: Decimal,
+    pub commission: Decimal,
+    pub commission_asset: Option<String>,
+    pub transaction_time: u64,
+    pub trade_id: Option<u64>,
+    pub working: bool,
+    pub maker: bool,
+    pub creation_time: Option<u64>,
+    pub cumulative_quote: Decimal,
+    pub last_quote: Decimal,
+    pub working_time: Option<u64>,
+    pub stp_mode: Option<String>,
+    pub expiry_reason: Option<String>,
+}
+
+impl ExecutionReport {
+    pub fn average_price(&self) -> Option<Decimal> {
+        if self.cumulative_qty.is_zero() {
+            None
+        } else {
+            Some(self.cumulative_quote / self.cumulative_qty)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetBalance {
+    pub asset: String,
+    pub free: Decimal,
+    pub locked: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountPosition {
+    pub event_time: u64,
+    pub update_time: u64,
+    pub balances: Vec<AssetBalance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalanceDelta {
+    pub event_time: u64,
+    pub asset: String,
+    pub delta: Decimal,
+    pub clear_time: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccountEvent {
+    Execution(ExecutionReport),
+    Position(AccountPosition),
+    BalanceDelta(BalanceDelta),
+    ExternalLock(BalanceDelta),
+    ListStatus(Value),
+    StreamTerminated { event_time: u64 },
+    ListenKeyExpired { event_time: u64 },
+    Other(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventParseError(pub String);
+
+impl fmt::Display for EventParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unreadable account event: {}", self.0)
+    }
+}
+
+impl std::error::Error for EventParseError {}
+
+fn text(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| x.as_str()).map(str::to_owned)
+}
+
+fn integer(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(|x| x.as_u64())
+}
+
+fn number(v: &Value, key: &str) -> Decimal {
+    dec(v.get(key)).unwrap_or(Decimal::ZERO)
+}
+
+fn need<T>(value: Option<T>, key: &str) -> Result<T, EventParseError> {
+    value.ok_or_else(|| EventParseError(key.to_string()))
+}
+
+impl AccountEvent {
+    pub fn parse(event: &ApiEvent) -> Result<Self, EventParseError> {
+        Self::parse_value(&event.event)
+    }
+
+    pub fn parse_value(v: &Value) -> Result<Self, EventParseError> {
+        let kind = need(text(v, "e"), "e")?;
+        let event_time = integer(v, "E").unwrap_or(0);
+        Ok(match kind.as_str() {
+            "executionReport" => Self::Execution(ExecutionReport {
+                event_time,
+                symbol: need(text(v, "s"), "s")?,
+                client_order_id: need(text(v, "c"), "c")?,
+                orig_client_order_id: text(v, "C").filter(|c| !c.is_empty()),
+                side: text(v, "S").as_deref().and_then(Side::parse),
+                order_type: text(v, "o").unwrap_or_default(),
+                time_in_force: text(v, "f").unwrap_or_default(),
+                quantity: number(v, "q"),
+                price: number(v, "p"),
+                stop_price: number(v, "P"),
+                execution_type: ExecutionType::parse(&need(text(v, "x"), "x")?),
+                status: OrderStatus::parse(&need(text(v, "X"), "X")?),
+                reject_reason: text(v, "r").unwrap_or_default(),
+                order_id: need(integer(v, "i"), "i")?,
+                last_qty: number(v, "l"),
+                cumulative_qty: number(v, "z"),
+                last_price: number(v, "L"),
+                commission: number(v, "n"),
+                commission_asset: text(v, "N"),
+                transaction_time: integer(v, "T").unwrap_or(event_time),
+                trade_id: v
+                    .get("t")
+                    .and_then(|t| t.as_i64())
+                    .filter(|t| *t >= 0)
+                    .map(|t| t as u64),
+                working: v.get("w").and_then(|w| w.as_bool()).unwrap_or(false),
+                maker: v.get("m").and_then(|m| m.as_bool()).unwrap_or(false),
+                creation_time: integer(v, "O"),
+                cumulative_quote: number(v, "Z"),
+                last_quote: number(v, "Y"),
+                working_time: integer(v, "W"),
+                stp_mode: text(v, "V"),
+                expiry_reason: text(v, "eR"),
+            }),
+            "outboundAccountPosition" => Self::Position(AccountPosition {
+                event_time,
+                update_time: integer(v, "u").unwrap_or(event_time),
+                balances: v
+                    .get("B")
+                    .and_then(|b| b.as_array())
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|b| {
+                                Some(AssetBalance {
+                                    asset: text(b, "a")?,
+                                    free: dec(b.get("f"))?,
+                                    locked: dec(b.get("l"))?,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            }),
+            "balanceUpdate" => Self::BalanceDelta(BalanceDelta {
+                event_time,
+                asset: need(text(v, "a"), "a")?,
+                delta: number(v, "d"),
+                clear_time: integer(v, "T").unwrap_or(event_time),
+            }),
+            "externalLockUpdate" => Self::ExternalLock(BalanceDelta {
+                event_time,
+                asset: need(text(v, "a"), "a")?,
+                delta: number(v, "d"),
+                clear_time: integer(v, "T").unwrap_or(event_time),
+            }),
+            "listStatus" => Self::ListStatus(v.clone()),
+            "eventStreamTerminated" => Self::StreamTerminated { event_time },
+            "listenKeyExpired" => Self::ListenKeyExpired { event_time },
+            _ => Self::Other(v.clone()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnOrderState {
+    Intended,
+    Sent,
+    Unknown,
+    Resting,
+    Replacing,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnOrder {
+    pub intent: NewOrder,
+    pub client_order_id: String,
+    pub state: OwnOrderState,
+    pub order_id: Option<u64>,
+    pub status: Option<OrderStatus>,
+    pub filled_qty: Decimal,
+    pub cumulative_quote: Decimal,
+    pub last_event_time: u64,
+    pub trade_ids: BTreeSet<u64>,
+    pub reject_reason: Option<String>,
+}
+
+impl OwnOrder {
+    pub fn intended(intent: NewOrder, client_order_id: impl Into<String>) -> Self {
+        Self {
+            intent,
+            client_order_id: client_order_id.into(),
+            state: OwnOrderState::Intended,
+            order_id: None,
+            status: None,
+            filled_qty: Decimal::ZERO,
+            cumulative_quote: Decimal::ZERO,
+            last_event_time: 0,
+            trade_ids: BTreeSet::new(),
+            reject_reason: None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.state == OwnOrderState::Done
+    }
+
+    pub fn is_working(&self) -> bool {
+        matches!(
+            self.state,
+            OwnOrderState::Resting | OwnOrderState::Replacing
+        )
+    }
+
+    pub fn average_price(&self) -> Option<Decimal> {
+        if self.filled_qty.is_zero() {
+            None
+        } else {
+            Some(self.cumulative_quote / self.filled_qty)
+        }
+    }
+
+    pub fn mark_sent(&mut self) {
+        if self.state == OwnOrderState::Intended {
+            self.state = OwnOrderState::Sent;
+        }
+    }
+
+    pub fn mark_unknown(&mut self) {
+        if matches!(
+            self.state,
+            OwnOrderState::Sent | OwnOrderState::Resting | OwnOrderState::Replacing
+        ) {
+            self.state = OwnOrderState::Unknown;
+        }
+    }
+
+    pub fn mark_replacing(&mut self) {
+        if self.state == OwnOrderState::Resting {
+            self.state = OwnOrderState::Replacing;
+        }
+    }
+
+    pub fn apply_response(&mut self, report: &OrderReport) {
+        if self.is_terminal() {
+            return;
+        }
+        self.order_id = Some(report.order_id);
+        self.absorb(
+            report.executed_qty,
+            report.cummulative_quote_qty,
+            report.transact_time.unwrap_or(0),
+        );
+        for fill in &report.fills {
+            self.trade_ids.insert(fill.trade_id);
+        }
+        self.settle(&report.status);
+    }
+
+    pub fn apply_report(&mut self, report: &ExecutionReport) -> bool {
+        if report.client_order_id != self.client_order_id
+            && report.orig_client_order_id.as_deref()
+                != Some(self.client_order_id.as_str())
+        {
+            return false;
+        }
+        if self.is_terminal() {
+            return true;
+        }
+        self.order_id = Some(report.order_id);
+        if let Some(trade_id) = report.trade_id
+            && report.execution_type == ExecutionType::Trade
+        {
+            self.trade_ids.insert(trade_id);
+        }
+        if report.execution_type == ExecutionType::Rejected {
+            self.reject_reason = Some(report.reject_reason.clone());
+        }
+        self.absorb(
+            report.cumulative_qty,
+            report.cumulative_quote,
+            report.event_time,
+        );
+        self.settle(&report.status);
+        true
+    }
+
+    pub fn resolve(&mut self, found: Option<&OrderReport>) {
+        match found {
+            Some(report) => {
+                if self.state == OwnOrderState::Unknown {
+                    self.state = OwnOrderState::Sent;
+                }
+                self.apply_response(report);
+            }
+            None => {
+                if self.state == OwnOrderState::Unknown {
+                    self.state = OwnOrderState::Intended;
+                }
+            }
+        }
+    }
+
+    pub fn apply_replace(
+        &mut self,
+        outcome: &CancelReplaceOutcome,
+        new_client_order_id: &str,
+    ) -> Option<OwnOrder> {
+        match &outcome.cancel {
+            HalfOutcome::Success(report) => {
+                if self.state == OwnOrderState::Replacing {
+                    self.state = OwnOrderState::Resting;
+                }
+                self.apply_response(report);
+            }
+            HalfOutcome::Failure(_) | HalfOutcome::NotAttempted => {
+                if self.state == OwnOrderState::Replacing {
+                    self.state = OwnOrderState::Resting;
+                }
+            }
+        }
+        match &outcome.new_order {
+            HalfOutcome::Success(report) => {
+                let mut replacement =
+                    OwnOrder::intended(self.intent.clone(), new_client_order_id);
+                replacement.state = OwnOrderState::Sent;
+                replacement.apply_response(report);
+                Some(replacement)
+            }
+            _ => None,
+        }
+    }
+
+    fn absorb(
+        &mut self,
+        cumulative_qty: Decimal,
+        cumulative_quote: Decimal,
+        event_time: u64,
+    ) {
+        if cumulative_qty >= self.filled_qty {
+            self.filled_qty = cumulative_qty;
+            self.cumulative_quote = cumulative_quote.max(self.cumulative_quote);
+        }
+        self.last_event_time = self.last_event_time.max(event_time);
+    }
+
+    fn settle(&mut self, status: &OrderStatus) {
+        self.status = Some(status.clone());
+        if status.is_terminal() {
+            self.state = OwnOrderState::Done;
+        } else if status.is_working() && self.state != OwnOrderState::Replacing {
+            self.state = OwnOrderState::Resting;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountStateKind {
+    Unknown,
+    Snapshotted,
+    Live,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountState {
+    pub kind: AccountStateKind,
+    pub balances: BTreeMap<String, AssetBalance>,
+    pub snapshot_time: Option<u64>,
+    pub last_event_time: u64,
+    pub dirty_assets: BTreeSet<String>,
+    pub maker_commission: Option<Decimal>,
+    pub taker_commission: Option<Decimal>,
+}
+
+impl Default for AccountState {
+    fn default() -> Self {
+        Self {
+            kind: AccountStateKind::Unknown,
+            balances: BTreeMap::new(),
+            snapshot_time: None,
+            last_event_time: 0,
+            dirty_assets: BTreeSet::new(),
+            maker_commission: None,
+            taker_commission: None,
+        }
+    }
+}
+
+impl AccountState {
+    pub fn apply_snapshot(&mut self, snapshot: &AccountSnapshot, subscribed: bool) {
+        self.balances = snapshot
+            .balances
+            .iter()
+            .map(|b| {
+                (
+                    b.asset.clone(),
+                    AssetBalance {
+                        asset: b.asset.clone(),
+                        free: b.free,
+                        locked: b.locked,
+                    },
+                )
+            })
+            .collect();
+        self.snapshot_time = snapshot.update_time;
+        self.maker_commission = snapshot.maker_commission.or(self.maker_commission);
+        self.taker_commission = snapshot.taker_commission.or(self.taker_commission);
+        self.dirty_assets.clear();
+        self.kind = if subscribed {
+            AccountStateKind::Live
+        } else {
+            AccountStateKind::Snapshotted
+        };
+    }
+
+    pub fn apply_event(&mut self, event: &AccountEvent) {
+        match event {
+            AccountEvent::Position(position) => {
+                if self.kind != AccountStateKind::Live {
+                    return;
+                }
+                if let Some(snapshot_time) = self.snapshot_time
+                    && position.update_time < snapshot_time
+                {
+                    return;
+                }
+                for balance in &position.balances {
+                    self.balances.insert(balance.asset.clone(), balance.clone());
+                    self.dirty_assets.remove(&balance.asset);
+                }
+                self.last_event_time = self.last_event_time.max(position.event_time);
+            }
+            AccountEvent::BalanceDelta(delta) | AccountEvent::ExternalLock(delta) => {
+                if self.kind == AccountStateKind::Live {
+                    self.dirty_assets.insert(delta.asset.clone());
+                    self.last_event_time = self.last_event_time.max(delta.event_time);
+                }
+            }
+            AccountEvent::StreamTerminated { .. }
+            | AccountEvent::ListenKeyExpired { .. } => {
+                self.mark_stale();
+            }
+            AccountEvent::Execution(_)
+            | AccountEvent::ListStatus(_)
+            | AccountEvent::Other(_) => {}
+        }
+    }
+
+    pub fn mark_stale(&mut self) {
+        if matches!(
+            self.kind,
+            AccountStateKind::Live | AccountStateKind::Snapshotted
+        ) {
+            self.kind = AccountStateKind::Stale;
+        }
+    }
+
+    pub fn balance(&self, asset: &str) -> Option<&AssetBalance> {
+        self.balances.get(asset)
+    }
+
+    pub fn trusted_balance(&self, asset: &str) -> Option<&AssetBalance> {
+        if self.kind != AccountStateKind::Live || self.dirty_assets.contains(asset) {
+            return None;
+        }
+        self.balances.get(asset)
+    }
+
+    pub fn within_residual(&self, asset: &str, bound: Decimal) -> Option<bool> {
+        let balance = self.trusted_balance(asset)?;
+        Some(balance.locked.is_zero() && balance.free + balance.locked <= bound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framework::private::request::{Balance, TimeInForce};
+    use serde_json::json;
+    use std::str::FromStr;
+
+    fn d(text: &str) -> Decimal {
+        Decimal::from_str(text).unwrap()
+    }
+
+    fn report_json(
+        x: &str,
+        status: &str,
+        l: &str,
+        z: &str,
+        last_price: &str,
+        trade_id: i64,
+        event_time: u64,
+    ) -> Value {
+        json!({
+            "e": "executionReport", "E": event_time, "s": "ETHBTC", "c": "mUvoqJxFIILMdfAW5iGSOW",
+            "S": "BUY", "o": "LIMIT", "f": "GTC", "q": "1.00000000", "p": "0.10264410", "P": "0.00000000",
+            "F": "0.00000000", "g": -1, "C": "", "x": x, "X": status, "r": "NONE", "i": 4293153,
+            "l": l, "z": z, "L": last_price, "n": "0", "N": null, "T": event_time - 1, "t": trade_id,
+            "I": 8641984, "w": true, "m": false, "M": false, "O": 1499405658657u64,
+            "Z": "0.00000000", "Y": "0.00000000", "Q": "0.00000000", "W": 1499405658657u64, "V": "NONE"
+        })
+    }
+
+    #[test]
+    fn the_documented_execution_report_parses() {
+        let event = AccountEvent::parse_value(&report_json(
+            "NEW",
+            "NEW",
+            "0.00000000",
+            "0.00000000",
+            "0.00000000",
+            -1,
+            1499405658658,
+        ))
+        .unwrap();
+        let AccountEvent::Execution(report) = event else {
+            panic!("expected an execution report");
+        };
+        assert_eq!(report.symbol, "ETHBTC");
+        assert_eq!(report.client_order_id, "mUvoqJxFIILMdfAW5iGSOW");
+        assert_eq!(report.orig_client_order_id, None);
+        assert_eq!(report.side, Some(Side::Buy));
+        assert_eq!(report.execution_type, ExecutionType::New);
+        assert_eq!(report.status, OrderStatus::New);
+        assert_eq!(report.order_id, 4293153);
+        assert_eq!(report.trade_id, None);
+        assert!(report.working && !report.maker);
+        assert_eq!(report.price, d("0.1026441"));
+        assert_eq!(report.average_price(), None);
+    }
+
+    #[test]
+    fn position_delta_and_termination_events_parse() {
+        let position = AccountEvent::parse_value(&json!({
+            "e": "outboundAccountPosition", "E": 1564034571105u64, "u": 1564034571073u64,
+            "B": [{"a": "ETH", "f": "10000.000000", "l": "0.000000"}]
+        }))
+        .unwrap();
+        let AccountEvent::Position(position) = position else {
+            panic!("expected a position");
+        };
+        assert_eq!(position.update_time, 1564034571073);
+        assert_eq!(position.balances[0].free, d("10000"));
+
+        let delta = AccountEvent::parse_value(&json!({
+            "e": "balanceUpdate", "E": 1573200697110u64, "a": "BTC", "d": "100.00000000", "T": 1573200697068u64
+        }))
+        .unwrap();
+        assert!(
+            matches!(delta, AccountEvent::BalanceDelta(ref b) if b.delta == d("100"))
+        );
+
+        let ended = AccountEvent::parse_value(
+            &json!({"e": "eventStreamTerminated", "E": 1728973001334u64}),
+        )
+        .unwrap();
+        assert_eq!(
+            ended,
+            AccountEvent::StreamTerminated {
+                event_time: 1728973001334
+            }
+        );
+        assert!(matches!(
+            AccountEvent::parse_value(&json!({"e": "somethingNew", "E": 1})).unwrap(),
+            AccountEvent::Other(_)
+        ));
+        assert!(AccountEvent::parse_value(&json!({"E": 1})).is_err());
+    }
+
+    fn intent() -> NewOrder {
+        NewOrder::limit(
+            "ETHBTC",
+            Side::Buy,
+            d("1"),
+            d("0.1026441"),
+            TimeInForce::Gtc,
+        )
+        .with_client_order_id("mUvoqJxFIILMdfAW5iGSOW")
+    }
+
+    fn execution(
+        x: &str,
+        status: &str,
+        l: &str,
+        z: &str,
+        trade_id: i64,
+        event_time: u64,
+    ) -> ExecutionReport {
+        let AccountEvent::Execution(report) = AccountEvent::parse_value(&report_json(
+            x,
+            status,
+            l,
+            z,
+            "0.10264410",
+            trade_id,
+            event_time,
+        ))
+        .unwrap() else {
+            panic!("expected an execution report");
+        };
+        report
+    }
+
+    #[test]
+    fn an_own_order_walks_from_intent_to_done_with_monotone_fills() {
+        let mut order = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
+        assert_eq!(order.state, OwnOrderState::Intended);
+        order.mark_sent();
+        assert_eq!(order.state, OwnOrderState::Sent);
+
+        assert!(order.apply_report(&execution("NEW", "NEW", "0", "0", -1, 10)));
+        assert_eq!(order.state, OwnOrderState::Resting);
+        assert_eq!(order.order_id, Some(4293153));
+
+        assert!(order.apply_report(&execution(
+            "TRADE",
+            "PARTIALLY_FILLED",
+            "0.4",
+            "0.4",
+            100,
+            20
+        )));
+        assert_eq!(order.filled_qty, d("0.4"));
+        assert!(order.trade_ids.contains(&100));
+
+        assert!(order.apply_report(&execution(
+            "TRADE",
+            "PARTIALLY_FILLED",
+            "0.2",
+            "0.2",
+            99,
+            15
+        )));
+        assert_eq!(
+            order.filled_qty,
+            d("0.4"),
+            "a stale report never lowers the fill"
+        );
+        assert_eq!(order.last_event_time, 20);
+
+        assert!(order.apply_report(&execution("TRADE", "FILLED", "0.6", "1", 101, 30)));
+        assert_eq!(order.state, OwnOrderState::Done);
+        assert!(order.is_terminal());
+        assert_eq!(order.trade_ids.len(), 3);
+
+        assert!(order.apply_report(&execution("CANCELED", "CANCELED", "0", "1", -1, 40)));
+        assert_eq!(
+            order.status,
+            Some(OrderStatus::Filled),
+            "terminal states absorb"
+        );
+
+        let mut other = execution("NEW", "NEW", "0", "0", -1, 1);
+        other.client_order_id = "someone-else".into();
+        assert!(!order.apply_report(&other));
+    }
+
+    #[test]
+    fn an_unknown_outcome_resolves_by_query_or_returns_to_intent() {
+        let mut order = OwnOrder::intended(intent(), "c-1");
+        order.mark_sent();
+        order.mark_unknown();
+        assert_eq!(order.state, OwnOrderState::Unknown);
+        order.resolve(None);
+        assert_eq!(order.state, OwnOrderState::Intended);
+
+        order.mark_sent();
+        order.mark_unknown();
+        let found = OrderReport::parse(&json!({
+            "symbol": "ETHBTC", "orderId": 7, "clientOrderId": "c-1", "status": "PARTIALLY_FILLED",
+            "executedQty": "0.25", "cummulativeQuoteQty": "0.025", "price": "0.1", "origQty": "1"
+        }))
+        .unwrap();
+        order.resolve(Some(&found));
+        assert_eq!(order.state, OwnOrderState::Resting);
+        assert_eq!(order.order_id, Some(7));
+        assert_eq!(order.filled_qty, d("0.25"));
+        assert_eq!(order.average_price(), Some(d("0.1")));
+    }
+
+    #[test]
+    fn a_cancel_replace_closes_the_old_instance_and_opens_the_new_one_only_on_success() {
+        let mut order = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
+        order.mark_sent();
+        order.apply_report(&execution("NEW", "NEW", "0", "0", -1, 10));
+        order.mark_replacing();
+        assert_eq!(order.state, OwnOrderState::Replacing);
+
+        let both = CancelReplaceOutcome::parse(
+            200,
+            &json!({
+                "cancelResult": "SUCCESS",
+                "newOrderResult": "SUCCESS",
+                "cancelResponse": {"symbol": "ETHBTC", "orderId": 4293153, "clientOrderId": "c-1", "status": "CANCELED"},
+                "newOrderResponse": {"symbol": "ETHBTC", "orderId": 8, "clientOrderId": "c-2", "status": "NEW"}
+            }),
+        )
+        .unwrap();
+        let replacement = order.apply_replace(&both, "c-2").expect("new instance");
+        assert_eq!(order.state, OwnOrderState::Done);
+        assert_eq!(replacement.state, OwnOrderState::Resting);
+        assert_eq!(replacement.order_id, Some(8));
+        assert_eq!(replacement.client_order_id, "c-2");
+
+        let mut second = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
+        second.mark_sent();
+        second.apply_report(&execution("NEW", "NEW", "0", "0", -1, 10));
+        second.mark_replacing();
+        let failed = CancelReplaceOutcome::parse(
+            409,
+            &json!({
+                "cancelResult": "FAILURE",
+                "newOrderResult": "NOT_ATTEMPTED",
+                "cancelResponse": {"code": -2011, "msg": "Unknown order sent."},
+                "newOrderResponse": null
+            }),
+        )
+        .unwrap();
+        assert!(second.apply_replace(&failed, "c-4").is_none());
+        assert_eq!(second.state, OwnOrderState::Resting);
+    }
+
+    fn snapshot(update_time: u64) -> AccountSnapshot {
+        AccountSnapshot {
+            balances: vec![
+                Balance {
+                    asset: "BTC".into(),
+                    free: d("1"),
+                    locked: d("0"),
+                },
+                Balance {
+                    asset: "USDT".into(),
+                    free: d("100"),
+                    locked: d("0"),
+                },
+            ],
+            maker_commission: Some(d("0.001")),
+            taker_commission: Some(d("0.001")),
+            can_trade: true,
+            permissions: vec!["SPOT".into()],
+            uid: Some(1),
+            update_time: Some(update_time),
+        }
+    }
+
+    fn position(update_time: u64, asset: &str, free: &str, locked: &str) -> AccountEvent {
+        AccountEvent::Position(AccountPosition {
+            event_time: update_time + 1,
+            update_time,
+            balances: vec![AssetBalance {
+                asset: asset.into(),
+                free: d(free),
+                locked: d(locked),
+            }],
+        })
+    }
+
+    #[test]
+    fn account_state_trusts_balances_only_live_and_after_the_snapshot() {
+        let mut account = AccountState::default();
+        assert_eq!(account.kind, AccountStateKind::Unknown);
+        account.apply_snapshot(&snapshot(1000), false);
+        assert_eq!(account.kind, AccountStateKind::Snapshotted);
+        assert_eq!(account.trusted_balance("BTC"), None);
+
+        account.apply_event(&position(1500, "BTC", "0.5", "0.5"));
+        assert_eq!(
+            account.balance("BTC").unwrap().free,
+            d("1"),
+            "events are ignored before Live"
+        );
+
+        account.apply_snapshot(&snapshot(1000), true);
+        assert_eq!(account.kind, AccountStateKind::Live);
+        account.apply_event(&position(900, "BTC", "9", "9"));
+        assert_eq!(
+            account.balance("BTC").unwrap().free,
+            d("1"),
+            "older than the snapshot"
+        );
+        account.apply_event(&position(1500, "BTC", "0.5", "0.5"));
+        assert_eq!(account.trusted_balance("BTC").unwrap().locked, d("0.5"));
+
+        account.apply_event(&AccountEvent::BalanceDelta(BalanceDelta {
+            event_time: 1600,
+            asset: "USDT".into(),
+            delta: d("10"),
+            clear_time: 1600,
+        }));
+        assert_eq!(
+            account.trusted_balance("USDT"),
+            None,
+            "a delta alone is not trusted"
+        );
+        assert_eq!(account.balance("USDT").unwrap().free, d("100"));
+        account.apply_event(&position(1700, "USDT", "110", "0"));
+        assert_eq!(account.trusted_balance("USDT").unwrap().free, d("110"));
+
+        assert_eq!(account.within_residual("BTC", d("0.001")), Some(false));
+        account.apply_event(&position(1800, "BTC", "0.0005", "0"));
+        assert_eq!(account.within_residual("BTC", d("0.001")), Some(true));
+
+        account.apply_event(&AccountEvent::StreamTerminated { event_time: 1900 });
+        assert_eq!(account.kind, AccountStateKind::Stale);
+        assert_eq!(account.trusted_balance("BTC"), None);
+        assert_eq!(account.within_residual("BTC", d("0.001")), None);
+    }
+}
