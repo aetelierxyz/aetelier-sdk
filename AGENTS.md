@@ -24,6 +24,8 @@ Declared in `aetelier-sdk/Cargo.toml`. Release binaries are built by
 | `rehydrate` | `aetelier-sdk` | `parquet` | `--features parquet,grpc` |
 | `entrepot` | `aetelier-sdk` | default | not released |
 
+Release assets are named `<binary>-<tag>-<triple>`, for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`.
+
 `md_worker` exits `0` after a stop or shutdown, `1` on a startup error, and `78` when every worker ended `Rejected` after a terminal gRPC rejection; a supervisor must not restart it after `78`.
 
 `grpc` compiles in the `solana` venue (`market_type = "onchain"`,
