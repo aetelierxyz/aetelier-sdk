@@ -9,6 +9,7 @@ entry is edited only to correct a factual error, never to restate its scope.
 ### Promotions
 
 - 2026-11-15 · `ci/release-github-hosted` (#31) — the `release` workflow runs on GitHub-hosted `ubuntu-24.04` runners, and a `workflow_dispatch` `tag` input builds an existing tag and attaches its binaries without moving the tag.
+- 2026-11-29 · `fix/rustsec-url-parquet` (#34) — `url` 2.5.9 and `arrow`/`parquet` 60.2.0 for RUSTSEC-2026-0592 and RUSTSEC-2026-0595, lock file only.
 
 ### Added
 
@@ -19,6 +20,10 @@ entry is edited only to correct a factual error, never to restate its scope.
 - The `binance` profile declares the 24 h connection lifetime, so its sockets rotate before the venue closes them.
 - `atlas.rs` admits the plane code `EXE`.
 - Example `private_smoke` (`--features private`): one signed round trip on the Spot Testnet.
+
+### Changed
+
+- `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested `blob:` URLs) and `arrow`/`parquet` 60.1.0 → 60.2.0 (RUSTSEC-2026-0595: bloom filters written in plaintext into encrypted Parquet; the SDK writes no encrypted Parquet), lock file only.
 
 ## v0.1.2 — 2026-11-12
 
