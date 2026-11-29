@@ -10,6 +10,10 @@ entry is edited only to correct a factual error, never to restate its scope.
 
 - 2026-11-15 · `ci/release-github-hosted` (#31) — the `release` workflow runs on GitHub-hosted `ubuntu-24.04` runners, and a `workflow_dispatch` `tag` input builds an existing tag and attaches its binaries without moving the tag.
 
+### Changed
+
+- `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested `blob:` URLs) and `arrow`/`parquet` 60.1.0 → 60.2.0 (RUSTSEC-2026-0595: bloom filters written in plaintext into encrypted Parquet; the SDK writes no encrypted Parquet), lock file only.
+
 ## v0.1.2 — 2026-11-12
 
 ### Promotions
