@@ -8,8 +8,13 @@ entry is edited only to correct a factual error, never to restate its scope.
 
 ### Promotions
 
+## v0.1.3 — 2026-11-29
+
+### Promotions
+
 - 2026-11-15 · `ci/release-github-hosted` (#31) — the `release` workflow runs on GitHub-hosted `ubuntu-24.04` runners, and a `workflow_dispatch` `tag` input builds an existing tag and attaches its binaries without moving the tag.
 - 2026-11-29 · `fix/rustsec-url-parquet` (#34) — `url` 2.5.9 and `arrow`/`parquet` 60.2.0 for RUSTSEC-2026-0592 and RUSTSEC-2026-0595, lock file only.
+- 2026-11-29 · `feature/binance-spot-private` (#33) — the `private` feature (signed Binance Spot WebSocket API client), the binance 24 h rotation, the shutdown-notice rotation, typed REST errors with the venue penalty gate.
 
 ### Added
 
