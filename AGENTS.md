@@ -45,8 +45,30 @@ Fixtures and their provenance: `aetelier-connect/datasets/README.md`. The
 `solana` captures are not distributed; without them under
 `aetelier-connect/datasets/solana/` its stream kinds report not applicable.
 
+## Private endpoints
+
+The `private` feature of `aetelier-connect` (off by default, `aetelier-sdk/private`
+re-exports it) is a signed client library for a venue's private WebSocket API:
+`framework::private::{sign, api, session, request, status}`. First venue: Binance
+Spot. It signs with Ed25519 (`session.logon`) or HMAC-SHA-256, correlates
+requests by id, restores logon and account-event subscription after a
+reconnect, types orders, cancels, cancel-replace, amend, queries, execution
+reports and account state, and checks a symbol's filters before a send.
+
+Key material enters only through environment variables named in the
+configuration (`KeyEnv`), is zeroized and never printed. The library holds no
+keys, stores no orders, and no hosted aetelier service calls it: execution runs
+in the user's own process.
+
+A live check against the Spot Testnet, with the user's own Testnet key:
+
+```
+BINANCE_TESTNET_API_KEY=<key> BINANCE_TESTNET_ED25519_KEY=<pem or path> cargo run -p aetelier-connect --example private_smoke --features private -- --symbol BTCUSDT
+```
+
 ## Scope
 
-This repository is the open data layer: collection, verification, persistence.
-Managed orchestration, hosted dashboards, and billing are a separate hosted
-product at <https://aetelier.xyz>.
+This repository is the open data layer: collection, verification, persistence,
+plus the `private` client library above for the user's own execution. Managed
+orchestration, hosted dashboards, and billing are a separate hosted product at
+<https://aetelier.xyz>; it hosts no execution keys and places no orders.

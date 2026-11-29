@@ -30,6 +30,7 @@ All off by default.
 
 - `grpc` — the `solana` venue on `yellowstone-grpc-client` 17 and `yellowstone-grpc-proto` 14.0.1: `framework::grpc`, `framework::adapters::solana`, its registry entry, `MarketWorker::with_grpc_connections`, the `capture_grpc` example and the `geyser` tests against an in-memory mock Geyser server. Without it a valid `solana` worker is refused at admission with an error naming the feature.
 - `parquet` — the Parquet examples `run_market_worker`, `read_market_worker` and `multi_sync_workers`; it gates no library code.
+- `private` — the signed private WebSocket API client: `framework::private` (`sign`, `api`, `session`, `request`, `status`), its optional dependencies `ed25519-dalek`, `hmac`, `sha2`, `zeroize` and `base64`, and the `private_smoke` example. Keys come only from environment variables named by the caller; nothing is persisted. First venue: Binance Spot.
 - `telemetry` — OpenTelemetry meters on the ingestion core (`IngestionCore::with_meters`).
 
 ## Running

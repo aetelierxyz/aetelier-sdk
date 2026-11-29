@@ -27,6 +27,8 @@ pub mod feed;
 pub mod grpc;
 pub mod model;
 pub mod onchain;
+#[cfg(feature = "private")]
+pub mod private;
 pub mod protocol;
 pub mod reconcile;
 pub mod registry;
@@ -35,6 +37,7 @@ pub mod runtime;
 pub mod slotbook;
 pub mod symbol;
 pub mod transport;
+pub mod venue_http;
 
 pub use budget::{
     BufferOverflow, ConnectionBudget, RateWindow, SourceMetrics, StreamBudget,

@@ -29,7 +29,9 @@ use crate::framework::model::{
     DomainEvent, Normalizer, ReconstructionModel, SeqPredicate, SnapshotSource,
 };
 use crate::framework::protocol::DeclaredSet;
-use crate::framework::protocol::{AckOutcome, Heartbeat, ProtocolHooks};
+use crate::framework::protocol::{
+    AckOutcome, ControlAction, Heartbeat, ProtocolHooks, shutdown_notice,
+};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
 use crate::framework::symbol::SymbolCodec;
 use crate::sources::binance::decoder::BinanceDecoder;
@@ -92,6 +94,14 @@ impl ProtocolHooks for BinanceHooks {
         Heartbeat::WsPong {
             every: Duration::from_secs(KEEPALIVE_SECS),
         }
+    }
+
+    fn connection_lifetime(&self) -> Option<Duration> {
+        BINANCE_PROFILE.budget.connection_lifetime
+    }
+
+    fn on_inbound_control(&self, text: &str) -> ControlAction {
+        shutdown_notice(text)
     }
 
     /// Binance answers `SUBSCRIBE` with `{"result":null,"id":1}` and rejects
@@ -211,7 +221,7 @@ static BINANCE_PROFILE: ExchangeProfile = ExchangeProfile {
         max_streams_per_socket: Some(1024),
         subscribe_rate: Vec::new(),
         connect_attempt_rate: None,
-        connection_lifetime: None,
+        connection_lifetime: Some(Duration::from_secs(24 * 60 * 60)),
     },
     schema_version: 1,
     protocol_revision: "binance-spot-v3",
@@ -354,9 +364,12 @@ impl crate::framework::rest::RestSnapshot for BinanceRestSnapshot {
             .fetch_depth(symbol, BINANCE_REST_DEPTH)
             .await
             .map_err(|e| {
-                crate::errors::ExchangeError::IoError(std::io::Error::other(
-                    e.to_string(),
-                ))
+                match e.downcast::<crate::framework::venue_http::VenueHttpError>() {
+                    Ok(venue) => crate::errors::ExchangeError::VenueHttp(venue),
+                    Err(other) => crate::errors::ExchangeError::IoError(
+                        std::io::Error::other(other.to_string()),
+                    ),
+                }
             })?;
         Ok(snap.to_normalized(symbol))
     }
@@ -481,6 +494,64 @@ mod tests {
                 predicate: SeqPredicate::RangeInclusive,
                 source: SnapshotSource::RestSnapshot,
             }
+        ));
+    }
+
+    #[test]
+    fn the_connection_lifetime_reaches_the_transport_hook() {
+        assert_eq!(
+            BinanceHooks.connection_lifetime(),
+            Some(Duration::from_secs(24 * 60 * 60))
+        );
+    }
+
+    #[test]
+    fn a_stream_shutdown_notice_carries_its_time() {
+        let frame = r#"{"e":"serverShutdown","E":1764316800000,"T":1764317400000}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(frame),
+            ControlAction::ShutdownAt {
+                epoch_ms: 1_764_317_400_000
+            }
+        ));
+    }
+
+    #[test]
+    fn an_api_shutdown_envelope_carries_its_time() {
+        let frame =
+            r#"{"event":{"e":"serverShutdown","E":1764316800000,"T":1764317400000}}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(frame),
+            ControlAction::ShutdownAt {
+                epoch_ms: 1_764_317_400_000
+            }
+        ));
+    }
+
+    #[test]
+    fn a_shutdown_notice_without_a_time_rotates_at_once() {
+        let frame = r#"{"e":"serverShutdown","E":1764316800000}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(frame),
+            ControlAction::ShutdownAt { epoch_ms: 0 }
+        ));
+    }
+
+    #[test]
+    fn data_and_ack_frames_are_not_shutdown_notices() {
+        let depth =
+            r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":2,"b":[],"a":[]}"#;
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(depth),
+            ControlAction::Ignore
+        ));
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(r#"{"result":null,"id":1}"#),
+            ControlAction::Ignore
+        ));
+        assert!(matches!(
+            BinanceHooks.on_inbound_control(r#"{"e":"serverShutdownX"}"#),
+            ControlAction::Ignore
         ));
     }
 }

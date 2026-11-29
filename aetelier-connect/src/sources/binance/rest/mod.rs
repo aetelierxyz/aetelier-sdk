@@ -39,8 +39,18 @@ impl BinanceRestClient {
             "{}/api/v3/depth?symbol={}&limit={}",
             self.base_url, symbol, limit,
         );
-        let resp = self.http.get(&url).send().await?.error_for_status()?;
-        let snapshot: BinanceDepthSnapshot = resp.json().await?;
+        crate::framework::venue_http::penalty_gate("binance")
+            .wait()
+            .await;
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        let resp = crate::framework::venue_http::checked("binance", resp).await?;
+        let snapshot: BinanceDepthSnapshot =
+            resp.json().await.map_err(|e| e.without_url())?;
         Ok(snapshot)
     }
 }

@@ -73,6 +73,7 @@ struct SourceMetricsInner {
     trade_gaps: AtomicU64,
     trades_lost: AtomicU64,
     trade_gap_incidents: AtomicU64,
+    server_shutdown_notices: AtomicU64,
     trade_gap_window_us: AtomicU64,
     possible_dropped_trades: AtomicU64,
     trade_loss_confidence: AtomicU64,
@@ -136,6 +137,8 @@ pub struct SourceMetricsSnapshot {
     pub resyncs: u64,
     pub checksum_fail: u64,
     pub flush_failures: u64,
+    #[serde(default)]
+    pub server_shutdown_notices: u64,
     /// Trade-continuity breaks (each may cover many lost prints).
     #[serde(default)]
     pub trade_gaps: u64,
@@ -285,6 +288,11 @@ impl SourceMetrics {
     /// A frame failed to inflate/decode and was skipped.
     pub fn bump_decode_err(&self) {
         self.inner.decode_err.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn bump_server_shutdown_notices(&self) {
+        self.inner
+            .server_shutdown_notices
+            .fetch_add(1, Ordering::Relaxed);
     }
     /// `n` events were dropped before emission (e.g. an unparseable trade side).
     pub fn add_dropped_frames(&self, n: u64) {
@@ -486,6 +494,7 @@ impl SourceMetrics {
             resyncs: i.resyncs.load(Ordering::Relaxed),
             checksum_fail: i.checksum_fail.load(Ordering::Relaxed),
             flush_failures: i.flush_failures.load(Ordering::Relaxed),
+            server_shutdown_notices: i.server_shutdown_notices.load(Ordering::Relaxed),
             trade_gaps: i.trade_gaps.load(Ordering::Relaxed),
             trades_lost: i.trades_lost.load(Ordering::Relaxed),
             trade_gap_incidents: i.trade_gap_incidents.load(Ordering::Relaxed),

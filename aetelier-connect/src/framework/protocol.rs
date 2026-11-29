@@ -37,6 +37,24 @@ pub enum ControlAction {
     Ignore,
     /// Reply with this frame (server-driven echo pings, e.g. HTX `{ping:int}`).
     Reply(Message),
+    ShutdownAt {
+        epoch_ms: u64,
+    },
+}
+
+pub fn shutdown_notice(text: &str) -> ControlAction {
+    if !text.contains("serverShutdown") {
+        return ControlAction::Ignore;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return ControlAction::Ignore;
+    };
+    let event = v.get("event").or_else(|| v.get("data")).unwrap_or(&v);
+    if event.get("e").and_then(|e| e.as_str()) != Some("serverShutdown") {
+        return ControlAction::Ignore;
+    }
+    let epoch_ms = event.get("T").and_then(|t| t.as_u64()).unwrap_or(0);
+    ControlAction::ShutdownAt { epoch_ms }
 }
 
 /// Classification of an inbound frame as a subscription acknowledgement.

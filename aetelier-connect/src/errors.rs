@@ -31,6 +31,9 @@ pub enum ExchangeError {
     /// frame replay not yet implemented for a not-yet-certified adapter).
     #[error("unsupported: {0}")]
     Unsupported(String),
+
+    #[error("{0}")]
+    VenueHttp(#[from] crate::framework::venue_http::VenueHttpError),
 }
 
 impl From<tokio_tungstenite::tungstenite::Error> for ExchangeError {

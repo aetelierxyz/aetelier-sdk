@@ -83,6 +83,13 @@ pub(crate) fn decode_ping_send_us(payload: &[u8]) -> Option<u64> {
     <[u8; 8]>::try_from(payload).ok().map(u64::from_le_bytes)
 }
 
+async fn outbound_recv(rx: &mut Option<mpsc::Receiver<Message>>) -> Option<Message> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn elapsed_at(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -123,6 +130,7 @@ pub struct WssTransport<H: ProtocolHooks, D: WssDecoder> {
     hooks: Arc<H>,
     symbols: Vec<String>,
     declared: aetelier_types::config::markets::market_config::DeclaredSet,
+    outbound: Option<mpsc::Receiver<Message>>,
     _decoder: PhantomData<fn() -> D>,
 }
 
@@ -137,8 +145,14 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
             hooks,
             symbols,
             declared,
+            outbound: None,
             _decoder: PhantomData,
         }
+    }
+
+    pub fn with_outbound(mut self, outbound: mpsc::Receiver<Message>) -> Self {
+        self.outbound = Some(outbound);
+        self
     }
 
     /// Run the message loop until the connection closes, goes stale, or `tx`'s
@@ -165,7 +179,7 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
     /// [`run`](Self::run) with explicit connect/staleness deadlines — the
     /// production consts in the public path, short values in tests.
     pub(crate) async fn run_with_deadlines(
-        self,
+        mut self,
         tx: mpsc::Sender<(D::Event, u64)>,
         rtt_us: Arc<AtomicU64>,
         metrics: SourceMetrics,
@@ -173,6 +187,7 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
         stale_after: Duration,
         mut shutdown: Option<watch::Receiver<bool>>,
     ) -> WssExitReason {
+        let mut outbound = self.outbound.take();
         // 1. Bootstrap (token / dynamic URL / login). Default no-op.
         let prepared = match self.hooks.prepare().await {
             Ok(p) => p,
@@ -329,7 +344,8 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
         let mut streamed = false;
         let mut health = HealthMonitor::new(stale_after);
         let connection_lifetime = self.hooks.connection_lifetime();
-        let rotate_at =
+        let mut rotation_lifetime = connection_lifetime;
+        let mut rotate_at =
             rotation_deadline(tokio::time::Instant::now(), connection_lifetime);
 
         loop {
@@ -344,7 +360,7 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
                     break;
                 }
                 _ = elapsed_at(rotate_at), if rotate_at.is_some() => {
-                    let lifetime = connection_lifetime.unwrap_or_default();
+                    let lifetime = rotation_lifetime.unwrap_or_default();
                     info!(?lifetime, "framework.wss.planned_rotation");
                     let mut w = writer.lock().await;
                     let _ = w.send(Message::Close(None)).await;
@@ -391,6 +407,18 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
                         ),
                     );
                     break;
+                }
+                frame = outbound_recv(&mut outbound), if outbound.is_some() => {
+                    match frame {
+                        Some(frame) => {
+                            if let Err(e) = writer.lock().await.send(frame).await {
+                                exit = WssExitReason::Transport(e);
+                                break;
+                            }
+                        }
+                        None => outbound = None,
+                    }
+                    continue;
                 }
                 _ = hb_dead_rx.changed() => {
                     if *hb_dead_rx.borrow() {
@@ -486,6 +514,20 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
                         exit = WssExitReason::HeartbeatWriteFailed(e);
                         break;
                     }
+                    continue;
+                }
+                ControlAction::ShutdownAt { epoch_ms } => {
+                    let remaining =
+                        Duration::from_millis(epoch_ms.saturating_sub(now_us() / 1000));
+                    let now = tokio::time::Instant::now();
+                    let at = rotation_deadline(now, Some(remaining));
+                    rotate_at = match (rotate_at, at) {
+                        (Some(current), Some(notice)) => Some(current.min(notice)),
+                        (current, notice) => current.or(notice),
+                    };
+                    rotation_lifetime = Some(remaining);
+                    metrics.bump_server_shutdown_notices();
+                    warn!(epoch_ms, ?remaining, "framework.wss.server_shutdown");
                     continue;
                 }
                 ControlAction::Ignore => {}
@@ -804,6 +846,68 @@ mod tests {
                 None,
             )
             .await
+    }
+
+    struct ShutdownHooks(String);
+
+    impl ProtocolHooks for ShutdownHooks {
+        fn endpoint(&self) -> String {
+            self.0.clone()
+        }
+        fn subscribe_frames(
+            &self,
+            _symbols: &[String],
+            _declared: &Prepared_DS,
+        ) -> Vec<Message> {
+            Vec::new()
+        }
+        fn on_inbound_control(&self, text: &str) -> ControlAction {
+            match serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|v| v.get("T").and_then(|t| t.as_u64()))
+            {
+                Some(epoch_ms) => ControlAction::ShutdownAt { epoch_ms },
+                None => ControlAction::Ignore,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_notice_rotates_before_its_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let notice_ms = now_us() / 1000 + 1_000;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let frame = format!(r#"{{"e":"serverShutdown","E":1,"T":{notice_ms}}}"#);
+            ws.send(Message::Text(frame.into())).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+
+        let transport = WssTransport::<ShutdownHooks, NoopDecoder>::new(
+            Arc::new(ShutdownHooks(format!("ws://{addr}"))),
+            vec!["TEST".to_string()],
+            Prepared_DS::all(),
+        );
+        let metrics = SourceMetrics::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let exit = transport
+            .run_with_deadlines(
+                tx,
+                Arc::new(AtomicU64::new(0)),
+                metrics.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                None,
+            )
+            .await;
+        let lifetime = match exit {
+            WssExitReason::PlannedRotation { lifetime } => lifetime,
+            other => panic!("expected a planned rotation, got {other:?}"),
+        };
+        assert!(lifetime <= Duration::from_secs(1));
+        assert_eq!(metrics.snapshot().server_shutdown_notices, 1);
     }
 
     #[test]

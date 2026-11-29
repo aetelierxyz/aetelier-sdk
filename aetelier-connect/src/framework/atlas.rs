@@ -85,7 +85,7 @@ pub fn is_valid_atlas_id(id: &str) -> bool {
         [p, e, a, n] => (*p, Some(*e), *a, *n),
         _ => return false,
     };
-    if !matches!(plane, "CTL" | "DAT" | "CMP" | "NET") {
+    if !matches!(plane, "CTL" | "DAT" | "CMP" | "NET" | "EXE") {
         return false;
     }
     if let Some(e) = entity
@@ -111,6 +111,8 @@ mod tests {
             "DAT-SEQ-2",
             "CTL-SV-T-12",
             "CMP-XV-INV-1",
+            "EXE-SS-INV-1",
+            "EXE-OR-T-9",
         ] {
             assert!(is_valid_atlas_id(ok), "{ok} should parse");
         }
