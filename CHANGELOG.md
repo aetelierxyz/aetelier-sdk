@@ -8,6 +8,8 @@ entry is edited only to correct a factual error, never to restate its scope.
 
 ### Promotions
 
+- 2026-11-29 · `ci/release-aarch64-targets` (#36) — the `release` workflow also builds `aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm` and `aarch64-apple-darwin` on `macos-15`; each target attaches on its own, and assets already on the Release are kept.
+
 ## v0.1.3 — 2026-11-29
 
 ### Promotions

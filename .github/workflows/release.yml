@@ -1,10 +1,3 @@
-# release — full gates + binaries on every version tag.
-#
-# Runs the complete CI gate against the tagged commit, builds the three
-# first-class binaries (md_worker, validate, rehydrate) in release mode for
-# linux-x64, and attaches them to the GitHub Release for the
-# tag. The Release itself is created by the maintainer (gh release create);
-# this workflow uploads artifacts to it.
 name: release
 
 on:
@@ -43,12 +36,15 @@ jobs:
   binaries:
     needs: gates
     strategy:
+      fail-fast: false
       matrix:
         include:
-          # Linux/X64 is built natively, no cross-compilation. macOS is not
-          # built here: released Docker images are Linux and never need one.
           - os: ubuntu-24.04
             triple: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+          - os: macos-15
+            triple: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -56,9 +52,18 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
       - name: install rust toolchain
         run: rustup toolchain install --no-self-update
+      - name: assert host triple
+        shell: bash
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$host" != "${{ matrix.triple }}" ]; then
+            echo "::error::expected ${{ matrix.triple }}, runner reports $host"
+            exit 1
+          fi
       - name: build release binaries
         run: cargo build --locked --release -p aetelier-sdk --features parquet,grpc --bin md_worker --bin validate --bin rehydrate
       - name: package
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -66,6 +71,17 @@ jobs:
             cp "target/release/$b" "dist/${b}-${TAG}-${{ matrix.triple }}"
           done
       - name: attach to release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$TAG" dist/* --clobber
+        run: |
+          set -euo pipefail
+          existing="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          for f in dist/*; do
+            name="$(basename "$f")"
+            if grep -qxF "$name" <<< "$existing"; then
+              echo "kept $name"
+            else
+              gh release upload "$TAG" "$f"
+            fi
+          done
