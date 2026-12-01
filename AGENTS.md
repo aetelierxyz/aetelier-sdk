@@ -58,7 +58,8 @@ Fixtures and their provenance: `aetelier-connect/datasets/README.md`. The
 
 The `private` feature of `aetelier-connect` (off by default, `aetelier-sdk/private`
 re-exports it) is a signed client library for a venue's private WebSocket API:
-`framework::private::{sign, api, session, request, status, store}`. First venue:
+`framework::private::{sign, api, session, request, status, store, lists, sor,
+symbol, ids, own}`. First venue:
 Binance Spot. It signs with Ed25519 (`session.logon`) or HMAC-SHA-256, correlates
 requests by id, restores logon and account-event subscription after a
 reconnect, types orders, cancels, cancel-replace, amend, queries, execution
@@ -78,7 +79,17 @@ refuses an order without a client order id (`RequestError::MissingClientOrderId`
 `OrderReport` requires `price`, `origQty`, `executedQty` and `cummulativeQuoteQty`;
 a `ParseError` carries the order id and the client order id of the answer it could
 not read. `OwnOrder::apply_answer` keeps an order answered with an `ACK` in `Sent`
-until its execution report arrives.
+until its execution report arrives. Order lists (`NewOrderList`: OCO, OTO, OTOCO)
+are placed with `place_order_list`, which refuses a list or a leg without a client
+order id, and read back as `OrderListReport`; `place_sor_order` routes `LIMIT` and
+base-quantity `MARKET` orders. `NewOrder` takes `trailing_delta`, `strategy_id` and
+`strategy_type`; a stop order needs a stop price or a trailing delta. `symbol_info`
+returns `SymbolInfo` (assets, precisions, status, filters), `price` and `book_ticker`
+the last price and the best bid and ask, `commission` a symbol's rates, `all_orders`
+the order history and `unfilled_order_count` the venue's order counts. `RangeStep::floor`
+and `ceil` round onto the venue's step, `ClientIdMint` mints client order ids,
+`OwnOrders` routes answers and execution reports to many own orders, and
+`subscribe_events_signed` subscribes account events without a logon (HMAC or Ed25519).
 
 Key material enters only through environment variables named in the
 configuration (`KeyEnv`), is zeroized and never printed. The library holds no

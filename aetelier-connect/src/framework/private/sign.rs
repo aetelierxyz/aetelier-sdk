@@ -211,6 +211,31 @@ fn scalar_text(value: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
+        other => canonical_json(other),
+    }
+}
+
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let body: Vec<String> = entries
+                .into_iter()
+                .map(|(key, item)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::Value::String(key.clone()),
+                        canonical_json(item)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", body.join(","))
+        }
+        serde_json::Value::Array(items) => {
+            let body: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", body.join(","))
+        }
         other => other.to_string(),
     }
 }
@@ -373,5 +398,29 @@ mod tests {
             ..env.clone()
         };
         assert!(KeyMaterial::from_env(&both, |_| Some("x".into())).is_err());
+    }
+
+    #[test]
+    fn a_nested_value_is_signed_with_sorted_keys_and_no_whitespace() {
+        let filter = serde_json::json!({
+            "s": ["BTCUSDT", "ETHUSDT"],
+            "e": ["executionReport"],
+            "nested": {"b": 1, "a": {"z": true, "y": null}}
+        });
+        assert_eq!(
+            canonical_json(&filter),
+            r#"{"e":["executionReport"],"nested":{"a":{"y":null,"z":true},"b":1},"s":["BTCUSDT","ETHUSDT"]}"#
+        );
+        let mut params = serde_json::Map::new();
+        params.insert("timestamp".into(), serde_json::json!(1770736694138u64));
+        params.insert("apiKey".into(), serde_json::json!("k"));
+        params.insert(
+            "filter".into(),
+            serde_json::json!({"x": ["TRADE"], "e": ["executionReport"]}),
+        );
+        assert_eq!(
+            canonical_ws_payload(&params),
+            r#"apiKey=k&filter={"e":["executionReport"],"x":["TRADE"]}&timestamp=1770736694138"#
+        );
     }
 }

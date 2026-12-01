@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::api::ApiEvent;
+use super::lists::ListStatus;
 use super::request::{
     AccountSnapshot, CancelReplaceOutcome, HalfOutcome, NewOrder, OrderAck, OrderAnswer,
     OrderReport, OrderStatus, Side, dec,
@@ -110,7 +111,7 @@ pub enum AccountEvent {
     Position(AccountPosition),
     BalanceDelta(BalanceDelta),
     ExternalLock(BalanceDelta),
-    ListStatus(Value),
+    ListStatus(ListStatus),
     StreamTerminated { event_time: u64 },
     ListenKeyExpired { event_time: u64 },
     Other(Value),
@@ -218,7 +219,7 @@ impl AccountEvent {
                 delta: number(v, "d"),
                 clear_time: integer(v, "T").unwrap_or(event_time),
             }),
-            "listStatus" => Self::ListStatus(v.clone()),
+            "listStatus" => Self::ListStatus(ListStatus::parse_event(v)?),
             "eventStreamTerminated" => Self::StreamTerminated { event_time },
             "listenKeyExpired" => Self::ListenKeyExpired { event_time },
             _ => Self::Other(v.clone()),

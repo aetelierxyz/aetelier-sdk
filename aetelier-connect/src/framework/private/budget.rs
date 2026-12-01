@@ -247,6 +247,10 @@ pub fn method_cost(method: &str, params: &Map<String, Value>) -> Cost {
         "order.test" | "sor.order.test" => Cost::new(1, 0),
         "order.cancel" | "openOrders.cancelAll" | "orderList.cancel" => Cost::new(1, 0),
         "order.cancelReplace" => Cost::new(1, 1),
+        "orderList.place.oco" | "orderList.place.oto" => Cost::new(1, 2),
+        "orderList.place.otoco" => Cost::new(1, 3),
+        "orderList.status" => Cost::new(4, 0),
+        "openOrderLists.status" => Cost::new(6, 0),
         "order.amend.keepPriority" => Cost::new(4, 0),
         "order.status" => Cost::new(4, 0),
         "openOrders.status" => Cost::new(if has("symbol") { 6 } else { 80 }, 0),
@@ -418,5 +422,18 @@ mod tests {
         assert_eq!(method_cost("session.logon", &empty), Cost::new(2, 0));
         assert_eq!(method_cost("time", &empty), Cost::new(1, 0));
         assert_eq!(method_cost("something.new", &empty), Cost::new(1, 0));
+    }
+
+    #[test]
+    fn order_lists_are_priced_by_their_order_count() {
+        let none = Map::new();
+        assert_eq!(method_cost("orderList.place.oco", &none), Cost::new(1, 2));
+        assert_eq!(method_cost("orderList.place.oto", &none), Cost::new(1, 2));
+        assert_eq!(method_cost("orderList.place.otoco", &none), Cost::new(1, 3));
+        assert_eq!(method_cost("orderList.cancel", &none), Cost::new(1, 0));
+        assert_eq!(method_cost("orderList.status", &none), Cost::new(4, 0));
+        assert_eq!(method_cost("openOrderLists.status", &none), Cost::new(6, 0));
+        assert_eq!(method_cost("allOrderLists", &none), Cost::new(20, 0));
+        assert_eq!(method_cost("sor.order.place", &none), Cost::new(1, 1));
     }
 }
