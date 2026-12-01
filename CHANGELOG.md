@@ -13,6 +13,7 @@ entry is edited only to correct a factual error, never to restate its scope.
 - 2026-12-01 · `feature/private-session-hardening-2` (#38) — the private session restores a lost account-event subscription, drains before a planned cut while new requests wait for the next connection, models `PERCENT_PRICE_BY_SIDE`, and the smoke example measures both cancel-replace shapes on the Testnet.
 - 2026-12-01 · `feature/private-session-hardening-3` (#39) — typed `session.logon` rejections (a clock skew re-sampled once, a rejected key final for the material), account consistency measured against a fresh snapshot with counted incidents, `own_orders.v1` persistence with recovery from the venue after a restart.
 - 2026-12-01 · `chore/hygiene-hardening` (#40) — production code under a crate-root lint block with no `unwrap()`, rustls in place of OpenSSL for `reqwest`, a pre-epoch venue time read as absent and counted, non-finite builder values refused, release binaries attested with `SHA256SUMS` and an SBOM, CI actions pinned with a `hygiene` job and a nightly `live` run, benches and property tests added.
+- 2026-12-01 · `feature/private-order-answers` (#41) — an order answer is typed in the shape the venue sent (`ACK` or a report), an order report requires its price and quantity fields and a parse failure names the order, an order without a client order id is refused before any send; both answer shapes measured on the Spot Testnet.
 
 ### Added
 
