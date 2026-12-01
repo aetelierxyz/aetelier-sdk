@@ -26,6 +26,7 @@ use crate::framework::venue_http::{RetryClass, penalty_gate};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_VENUE: &str = "binance";
+pub const CLOSE_ALL_ATTEMPTS: u8 = 2;
 const OUTBOUND_DEPTH: usize = 64;
 const FRAME_DEPTH: usize = 256;
 
@@ -112,6 +113,19 @@ impl From<ParseError> for OrderFailure {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloseAll {
+    pub canceled: Vec<OrderReport>,
+    pub remaining: Vec<OrderReport>,
+    pub attempts: u8,
+}
+
+impl CloseAll {
+    pub fn is_clean(&self) -> bool {
+        self.remaining.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub endpoint: String,
@@ -144,7 +158,7 @@ struct Inner {
     config: SessionConfig,
     outbound: Mutex<mpsc::Sender<Message>>,
     pending: Pending,
-    state: Mutex<SessionState>,
+    state: watch::Sender<SessionState>,
     desired: Mutex<Desired>,
     budget: Mutex<RequestBudget>,
     clock_offset_ms: AtomicI64,
@@ -156,11 +170,18 @@ struct Inner {
 
 impl Inner {
     fn state(&self) -> SessionState {
-        *lock(&self.state)
+        *self.state.borrow()
     }
 
     fn set_state(&self, next: SessionState) {
-        *lock(&self.state) = next;
+        self.state.send_if_modified(|current| {
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        });
     }
 
     fn venue_time_ms(&self) -> u64 {
@@ -227,10 +248,7 @@ impl Inner {
             return Err(ApiFailure::Disconnected);
         }
         match tokio::time::timeout(self.config.request_timeout, rx).await {
-            Ok(Ok(response)) => {
-                self.account_for(&response);
-                Ok(response)
-            }
+            Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(ApiFailure::Unknown {
                 method: method.to_string(),
             }),
@@ -350,6 +368,15 @@ async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>)
     }
 }
 
+async fn wait_for_gate(venue: &str, shutdown: &mut watch::Receiver<bool>) -> bool {
+    while let Some(remaining) = penalty_gate(venue).remaining() {
+        if wait_or_shutdown(remaining, shutdown).await {
+            return true;
+        }
+    }
+    false
+}
+
 async fn supervise(
     inner: Arc<Inner>,
     mut shutdown: watch::Receiver<bool>,
@@ -396,6 +423,7 @@ async fn supervise(
             match frame {
                 ApiFrame::Response(resp) => {
                     policy.on_message_received();
+                    inner.account_for(&resp);
                     let waiter = lock(&inner.pending).remove(&resp.id);
                     if let Some(waiter) = waiter {
                         let _ = waiter.send(resp);
@@ -433,7 +461,7 @@ async fn supervise(
                 return WssExitReason::ConnectionFailed(reason);
             }
         };
-        if stop {
+        if stop || wait_for_gate(&inner.config.venue, &mut shutdown).await {
             return WssExitReason::StreamEnded;
         }
     }
@@ -447,12 +475,13 @@ impl ApiSession {
         let (event_tx, event_rx) = mpsc::channel(FRAME_DEPTH);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_DEPTH);
+        let (state_tx, _) = watch::channel(SessionState::Disconnected);
         let inner = Arc::new(Inner {
             material: Arc::new(material),
             config,
             outbound: Mutex::new(out_tx),
             pending: Mutex::default(),
-            state: Mutex::new(SessionState::Disconnected),
+            state: state_tx,
             desired: Mutex::default(),
             budget: Mutex::default(),
             clock_offset_ms: AtomicI64::new(0),
@@ -474,6 +503,10 @@ impl ApiSession {
 
     pub fn state(&self) -> SessionState {
         self.inner.state()
+    }
+
+    pub fn state_changes(&self) -> watch::Receiver<SessionState> {
+        self.inner.state.subscribe()
     }
 
     pub fn generation(&self) -> u64 {
@@ -658,6 +691,28 @@ impl ApiSession {
         Ok(OrderReport::parse_list(&result)?)
     }
 
+    pub async fn close_all(&self, symbol: &str) -> Result<CloseAll, OrderFailure> {
+        let mut canceled = Vec::new();
+        let mut attempts = 0u8;
+        loop {
+            attempts += 1;
+            match self.cancel_all(symbol).await {
+                Ok(reports) => canceled.extend(reports),
+                Err(OrderFailure::Api(ApiFailure::Rejected(ref error)))
+                    if error.code == Some(-2011) => {}
+                Err(failure) => return Err(failure),
+            }
+            let remaining = self.open_orders(Some(symbol)).await?;
+            if remaining.is_empty() || attempts >= CLOSE_ALL_ATTEMPTS {
+                return Ok(CloseAll {
+                    canceled,
+                    remaining,
+                    attempts,
+                });
+            }
+        }
+    }
+
     pub async fn cancel_replace(
         &self,
         replace: &CancelReplace,
@@ -778,6 +833,7 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::framework::private::sign::{ApiKey, Ed25519Signer, HmacSigner, Signer};
+    use crate::framework::private::status::{AccountState, AccountStateKind};
     use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::AtomicUsize;
 
@@ -848,6 +904,7 @@ mod tests {
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let mut logged_on = false;
                     let mut orders_seen: u64 = 0;
+                    let mut residual_checks: u64 = 0;
                     while let Some(Ok(message)) = ws.next().await {
                         let Message::Text(text) = message else {
                             continue;
@@ -912,6 +969,20 @@ mod tests {
                                 if params["symbol"] == "SILENT" {
                                     continue;
                                 }
+                                if params["symbol"] == "BANNED" {
+                                    let banned = json!({
+                                        "id": id,
+                                        "status": 418,
+                                        "error": {
+                                            "code": -1003,
+                                            "msg": "Way too much request weight used; IP banned",
+                                            "data": { "serverTime": now_ms(), "retryAfter": now_ms() + 2_500 }
+                                        }
+                                    })
+                                    .to_string();
+                                    ws.send(Message::Text(banned.into())).await.unwrap();
+                                    break;
+                                }
                                 if params["symbol"] == "BUSY" {
                                     json!({
                                         "id": id,
@@ -966,14 +1037,20 @@ mod tests {
                                     report(&params, order_id, "CANCELED", "0.00000000"),
                                 )
                             }
-                            "openOrders.cancelAll" => reply(
-                                &id,
-                                json!([
-                                    report(&params, 1, "CANCELED", "0.00000000"),
-                                    report(&params, 2, "CANCELED", "0.50000000"),
-                                    { "orderListId": 5, "contingencyType": "OCO", "orders": [] }
-                                ]),
-                            ),
+                            "openOrders.cancelAll" => {
+                                if params["symbol"] == "EMPTY" {
+                                    rejection(&id, 400, -2011, "Unknown order sent.")
+                                } else {
+                                    reply(
+                                        &id,
+                                        json!([
+                                            report(&params, 1, "CANCELED", "0.00000000"),
+                                            report(&params, 2, "CANCELED", "0.50000000"),
+                                            { "orderListId": 5, "contingencyType": "OCO", "orders": [] }
+                                        ]),
+                                    )
+                                }
+                            }
                             "order.cancelReplace" => {
                                 if params["cancelOrderId"] == 409 {
                                     json!({
@@ -1015,10 +1092,23 @@ mod tests {
                                 &id,
                                 report(&params, 1, "PARTIALLY_FILLED", "0.50000000"),
                             ),
-                            "openOrders.status" => reply(
-                                &id,
-                                json!([report(&params, 1, "NEW", "0.00000000")]),
-                            ),
+                            "openOrders.status" => {
+                                let one_open =
+                                    json!([report(&params, 1, "NEW", "0.00000000")]);
+                                let open = match params["symbol"].as_str() {
+                                    Some("CLEAN") | Some("EMPTY") => json!([]),
+                                    Some("RESIDUAL") => {
+                                        residual_checks += 1;
+                                        if residual_checks > 1 {
+                                            json!([])
+                                        } else {
+                                            one_open
+                                        }
+                                    }
+                                    _ => one_open,
+                                };
+                                reply(&id, open)
+                            }
                             "account.status" => reply(
                                 &id,
                                 json!({
@@ -1077,6 +1167,109 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         condition()
+    }
+
+    async fn next_state(states: &mut watch::Receiver<SessionState>) -> SessionState {
+        tokio::time::timeout(Duration::from_secs(2), states.changed())
+            .await
+            .expect("a state change within two seconds")
+            .expect("a live session");
+        *states.borrow_and_update()
+    }
+
+    #[tokio::test]
+    async fn the_state_watch_follows_logon_subscription_and_logout() {
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        let mut states = session.state_changes();
+        assert_eq!(*states.borrow_and_update(), SessionState::Connected);
+
+        session.logon().await.unwrap();
+        assert_eq!(next_state(&mut states).await, SessionState::LoggedOn);
+        session.subscribe_events(None).await.unwrap();
+        assert_eq!(next_state(&mut states).await, SessionState::Subscribed);
+        session.unsubscribe_events(None).await.unwrap();
+        assert_eq!(next_state(&mut states).await, SessionState::LoggedOn);
+        session.logout().await.unwrap();
+        assert_eq!(next_state(&mut states).await, SessionState::Connected);
+
+        let mut account = AccountState::default();
+        let snapshot = session.account_status(true).await.unwrap();
+        account.apply_snapshot(&snapshot, true);
+        assert!(account.apply_session_state(*states.borrow()));
+        assert_eq!(account.kind, AccountStateKind::Stale);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_418_arms_the_gate_and_the_reconnect_waits_for_retry_after() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.venue = format!("ban-test-{}", now_ms());
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config.clone(), ed25519_material());
+        session.logon().await.unwrap();
+
+        let banned_at = tokio::time::Instant::now();
+        let banned = session
+            .call("order.place", order_params("BANNED"), Security::Signed)
+            .await
+            .unwrap_err();
+        let ApiFailure::Rejected(error) = banned else {
+            panic!("expected a 418 rejection, got {banned:?}");
+        };
+        assert_eq!(error.status, 418);
+        assert!(
+            penalty_gate(&config.venue)
+                .remaining()
+                .is_some_and(|d| d >= Duration::from_secs(1))
+        );
+
+        let reconnected = wait_until(Duration::from_secs(8), || {
+            session.generation() >= 2 && session.state() == SessionState::LoggedOn
+        })
+        .await;
+        assert!(
+            reconnected,
+            "state {:?} generation {}",
+            session.state(),
+            session.generation()
+        );
+        assert!(
+            banned_at.elapsed() >= Duration::from_millis(2_000),
+            "the reconnect must wait for the ban to lift: {:?}",
+            banned_at.elapsed()
+        );
+        assert_eq!(counters.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(session.status().await.unwrap()["apiKey"], "test-key");
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn close_all_confirms_through_open_orders_and_repeats_once() {
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+
+        let clean = session.close_all("CLEAN").await.unwrap();
+        assert_eq!(clean.attempts, 1);
+        assert_eq!(clean.canceled.len(), 2);
+        assert!(clean.is_clean());
+
+        let residual = session.close_all("RESIDUAL").await.unwrap();
+        assert_eq!(residual.attempts, 2);
+        assert_eq!(residual.canceled.len(), 4);
+        assert!(residual.is_clean());
+
+        let empty = session.close_all("EMPTY").await.unwrap();
+        assert_eq!(empty.attempts, 1);
+        assert!(empty.canceled.is_empty());
+        assert!(empty.is_clean());
+        session.drain().await;
     }
 
     #[tokio::test]

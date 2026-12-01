@@ -9,6 +9,7 @@ use super::request::{
     AccountSnapshot, CancelReplaceOutcome, HalfOutcome, NewOrder, OrderReport,
     OrderStatus, Side, dec,
 };
+use super::session::SessionState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionType {
@@ -519,6 +520,15 @@ impl AccountState {
         }
     }
 
+    pub fn apply_session_state(&mut self, state: SessionState) -> bool {
+        if state == SessionState::Subscribed {
+            return false;
+        }
+        let before = self.kind;
+        self.mark_stale();
+        before != self.kind
+    }
+
     pub fn balance(&self, asset: &str) -> Option<&AssetBalance> {
         self.balances.get(asset)
     }
@@ -869,5 +879,24 @@ mod tests {
         assert_eq!(account.kind, AccountStateKind::Stale);
         assert_eq!(account.trusted_balance("BTC"), None);
         assert_eq!(account.within_residual("BTC", d("0.001")), None);
+    }
+
+    #[test]
+    fn a_session_leaving_subscribed_marks_the_account_stale() {
+        let mut account = AccountState::default();
+        assert!(!account.apply_session_state(SessionState::Disconnected));
+        assert_eq!(account.kind, AccountStateKind::Unknown);
+
+        account.apply_snapshot(&snapshot(1000), true);
+        assert!(!account.apply_session_state(SessionState::Subscribed));
+        assert_eq!(account.kind, AccountStateKind::Live);
+
+        assert!(account.apply_session_state(SessionState::LoggedOn));
+        assert_eq!(account.kind, AccountStateKind::Stale);
+        assert_eq!(account.trusted_balance("BTC"), None);
+        assert!(!account.apply_session_state(SessionState::Disconnected));
+
+        account.apply_snapshot(&snapshot(2000), true);
+        assert_eq!(account.trusted_balance("BTC").unwrap().free, d("1"));
     }
 }
