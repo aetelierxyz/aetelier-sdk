@@ -21,6 +21,7 @@ use super::request::{
     NewOrder, OrderRef, OrderReport, ParseError, RequestError, SymbolFilters, TradeFill,
 };
 use super::sign::{KeyKind, KeyMaterial, canonical_ws_payload};
+use super::status::{AccountState, Consistency};
 use crate::clients::disconnect::{DisconnectReason, WssExitReason};
 use crate::clients::reconnect::{ReconnectAction, ReconnectPolicy};
 use crate::framework::budget::SourceMetrics;
@@ -52,14 +53,58 @@ pub enum Security {
     Signed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogonReason {
+    Timestamp,
+    Signature,
+    KeyFormat,
+    KeyRejected,
+}
+
+impl LogonReason {
+    pub fn of_code(code: i64) -> Option<Self> {
+        match code {
+            -1021 => Some(Self::Timestamp),
+            -1022 => Some(Self::Signature),
+            -2014 => Some(Self::KeyFormat),
+            -2015 => Some(Self::KeyRejected),
+            _ => None,
+        }
+    }
+
+    pub fn is_fatal(self) -> bool {
+        self != Self::Timestamp
+    }
+}
+
+impl fmt::Display for LogonReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Timestamp => "timestamp outside the venue's window",
+            Self::Signature => "signature not valid for the key",
+            Self::KeyFormat => "api key format invalid",
+            Self::KeyRejected => "api key, ip or permissions rejected",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApiFailure {
     Rejected(ApiError),
-    Unknown { method: String },
+    LogonRejected {
+        reason: LogonReason,
+        error: ApiError,
+    },
+    Unknown {
+        method: String,
+    },
     Disconnected,
     Draining,
     NotLoggedOn,
-    WrongKeyKind { needed: KeyKind, have: KeyKind },
+    WrongKeyKind {
+        needed: KeyKind,
+        have: KeyKind,
+    },
     Malformed(String),
 }
 
@@ -67,6 +112,9 @@ impl fmt::Display for ApiFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected(e) => write!(f, "rejected: {e}"),
+            Self::LogonRejected { reason, error } => {
+                write!(f, "logon rejected, {reason}: {error}")
+            }
             Self::Unknown { method } => {
                 write!(f, "outcome unknown: no response to {method}")
             }
@@ -169,6 +217,7 @@ struct Inner {
     stopping: watch::Receiver<bool>,
     rotating: AtomicBool,
     desired: Mutex<Desired>,
+    rejected: Mutex<Option<(LogonReason, ApiError)>>,
     budget: Mutex<RequestBudget>,
     clock_offset_ms: AtomicI64,
     next_id: AtomicU64,
@@ -322,6 +371,23 @@ impl Inner {
             .map_err(ApiFailure::Rejected)
     }
 
+    async fn sync_clock(&self) -> Result<i64, ApiFailure> {
+        let before = now_ms() as i64;
+        let result = self.call("time", Map::new(), Security::Public).await?;
+        let after = now_ms() as i64;
+        let server = result
+            .get("serverTime")
+            .and_then(|t| t.as_i64())
+            .ok_or_else(|| ApiFailure::Malformed("time.serverTime".into()))?;
+        let offset = server - (before + after) / 2;
+        self.clock_offset_ms.store(offset, Ordering::Relaxed);
+        Ok(offset)
+    }
+
+    fn logon_rejection(&self) -> Option<(LogonReason, ApiError)> {
+        lock(&self.rejected).clone()
+    }
+
     async fn do_logon(&self) -> Result<Value, ApiFailure> {
         let have = self.material.signer.kind();
         if have != KeyKind::Ed25519 {
@@ -330,13 +396,38 @@ impl Inner {
                 have,
             });
         }
-        let result = self
-            .call("session.logon", Map::new(), Security::Signed)
-            .await?;
-        if self.state() == SessionState::Connected {
-            self.set_state(SessionState::LoggedOn);
+        if let Some((reason, error)) = self.logon_rejection() {
+            return Err(ApiFailure::LogonRejected { reason, error });
         }
-        Ok(result)
+        let mut resampled = false;
+        loop {
+            let error = match self
+                .call("session.logon", Map::new(), Security::Signed)
+                .await
+            {
+                Ok(result) => {
+                    if self.state() == SessionState::Connected {
+                        self.set_state(SessionState::LoggedOn);
+                    }
+                    return Ok(result);
+                }
+                Err(ApiFailure::Rejected(error)) => error,
+                Err(other) => return Err(other),
+            };
+            let Some(reason) = error.code.and_then(LogonReason::of_code) else {
+                return Err(ApiFailure::Rejected(error));
+            };
+            if reason == LogonReason::Timestamp && !resampled {
+                resampled = true;
+                self.sync_clock().await?;
+                continue;
+            }
+            if reason.is_fatal() {
+                *lock(&self.rejected) = Some((reason, error.clone()));
+                lock(&self.desired).logged_on = false;
+            }
+            return Err(ApiFailure::LogonRejected { reason, error });
+        }
     }
 
     async fn do_subscribe(&self, filter: Option<Value>) -> Result<u64, ApiFailure> {
@@ -638,6 +729,7 @@ impl ApiSession {
             stopping: shutdown_rx.clone(),
             rotating: AtomicBool::new(false),
             desired: Mutex::default(),
+            rejected: Mutex::default(),
             budget: Mutex::default(),
             clock_offset_ms: AtomicI64::new(0),
             next_id: AtomicU64::new(1),
@@ -720,22 +812,17 @@ impl ApiSession {
     }
 
     pub async fn sync_clock(&self) -> Result<i64, ApiFailure> {
-        let before = now_ms() as i64;
-        let result = self.call("time", Map::new(), Security::Public).await?;
-        let after = now_ms() as i64;
-        let server = result
-            .get("serverTime")
-            .and_then(|t| t.as_i64())
-            .ok_or_else(|| ApiFailure::Malformed("time.serverTime".into()))?;
-        let offset = server - (before + after) / 2;
-        self.inner.clock_offset_ms.store(offset, Ordering::Relaxed);
-        Ok(offset)
+        self.inner.sync_clock().await
     }
 
     pub async fn logon(&self) -> Result<Value, ApiFailure> {
         let result = self.inner.do_logon().await?;
         lock(&self.inner.desired).logged_on = true;
         Ok(result)
+    }
+
+    pub fn logon_rejection(&self) -> Option<LogonReason> {
+        self.inner.logon_rejection().map(|(reason, _)| reason)
     }
 
     pub async fn status(&self) -> Result<Value, ApiFailure> {
@@ -950,6 +1037,15 @@ impl ApiSession {
         Ok(AccountSnapshot::parse(&result)?)
     }
 
+    pub async fn account_consistency(
+        &self,
+        account: &mut AccountState,
+        bound_for: impl Fn(&str) -> Decimal,
+    ) -> Result<Consistency, OrderFailure> {
+        let fresh = self.account_status(true).await?;
+        Ok(account.check_consistency(&fresh, bound_for))
+    }
+
     pub async fn my_trades(
         &self,
         symbol: &str,
@@ -977,7 +1073,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -998,14 +1094,19 @@ mod tests {
     struct Counters {
         connections: AtomicUsize,
         logons: AtomicUsize,
+        logon_attempts: AtomicUsize,
         subscriptions: AtomicUsize,
     }
 
-    fn ed25519_material() -> KeyMaterial {
+    fn material_with_key(key: &str) -> KeyMaterial {
         KeyMaterial {
-            api_key: ApiKey::new("test-key".into()),
+            api_key: ApiKey::new(key.into()),
             signer: Signer::Ed25519(Ed25519Signer::from_seed(&SEED)),
         }
+    }
+
+    fn ed25519_material() -> KeyMaterial {
+        material_with_key("test-key")
     }
 
     fn reply(id: &Value, result: Value) -> String {
@@ -1058,6 +1159,7 @@ mod tests {
                     counters.connections.fetch_add(1, Ordering::Relaxed);
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let mut logged_on = false;
+                    let mut skew_answered = false;
                     let mut orders_seen: u64 = 0;
                     let mut residual_checks: u64 = 0;
                     while let Some(Ok(message)) = ws.next().await {
@@ -1095,8 +1197,43 @@ mod tests {
                                 reply(&id, json!({}))
                             }
                             "session.logon" => {
+                                counters.logon_attempts.fetch_add(1, Ordering::Relaxed);
+                                let key = params["apiKey"].as_str().unwrap_or_default();
+                                let revoked = key == "revoked"
+                                    && counters.logons.load(Ordering::Relaxed) >= 1;
                                 if !signed {
                                     rejection(&id, 400, -1102, "signature missing")
+                                } else if key == "skewed" && !skew_answered {
+                                    skew_answered = true;
+                                    rejection(
+                                        &id,
+                                        400,
+                                        -1021,
+                                        "Timestamp for this request is outside of the recvWindow.",
+                                    )
+                                } else if key == "skewed-forever" {
+                                    rejection(
+                                        &id,
+                                        400,
+                                        -1021,
+                                        "Timestamp for this request is outside of the recvWindow.",
+                                    )
+                                } else if key == "bad-sig" {
+                                    rejection(
+                                        &id,
+                                        400,
+                                        -1022,
+                                        "Signature for this request is not valid.",
+                                    )
+                                } else if key == "bad-fmt" {
+                                    rejection(&id, 400, -2014, "API-key format invalid.")
+                                } else if key == "rejected" || revoked {
+                                    rejection(
+                                        &id,
+                                        401,
+                                        -2015,
+                                        "Invalid API-key, IP, or permissions for action.",
+                                    )
                                 } else {
                                     logged_on = true;
                                     counters.logons.fetch_add(1, Ordering::Relaxed);
@@ -1279,15 +1416,45 @@ mod tests {
                                     "amendedOrder": report(&params, 1, "NEW", "0.00000000")
                                 }),
                             ),
-                            "order.status" => reply(
-                                &id,
-                                report(&params, 1, "PARTIALLY_FILLED", "0.50000000"),
-                            ),
+                            "order.status" => {
+                                match params["origClientOrderId"].as_str() {
+                                    Some("gone-2") => {
+                                        let mut filled =
+                                            report(&params, 22, "FILLED", "1.000");
+                                        filled["clientOrderId"] = json!("gone-2");
+                                        reply(&id, filled)
+                                    }
+                                    Some("ghost-3") => rejection(
+                                        &id,
+                                        400,
+                                        -2013,
+                                        "Order does not exist.",
+                                    ),
+                                    _ => reply(
+                                        &id,
+                                        report(
+                                            &params,
+                                            1,
+                                            "PARTIALLY_FILLED",
+                                            "0.50000000",
+                                        ),
+                                    ),
+                                }
+                            }
                             "openOrders.status" => {
                                 let one_open =
                                     json!([report(&params, 1, "NEW", "0.00000000")]);
                                 let open = match params["symbol"].as_str() {
                                     Some("CLEAN") | Some("EMPTY") => json!([]),
+                                    Some("RECOVER") => {
+                                        let mut kept =
+                                            report(&params, 11, "NEW", "0.00000000");
+                                        kept["clientOrderId"] = json!("kept-1");
+                                        let mut orphan =
+                                            report(&params, 99, "NEW", "0.00000000");
+                                        orphan["clientOrderId"] = json!("orphan-9");
+                                        json!([kept, orphan])
+                                    }
                                     Some("RESIDUAL") => {
                                         residual_checks += 1;
                                         if residual_checks > 1 {
@@ -1391,6 +1558,237 @@ mod tests {
         account.apply_snapshot(&snapshot, true);
         assert!(account.apply_session_state(*states.borrow()));
         assert_eq!(account.kind, AccountStateKind::Stale);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_skewed_clock_is_resampled_once_and_the_logon_retried() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, material_with_key("skewed"));
+        assert_eq!(session.clock_offset_ms(), 0);
+
+        session.logon().await.unwrap();
+        assert_eq!(session.state(), SessionState::LoggedOn);
+        assert_eq!(counters.logon_attempts.load(Ordering::Relaxed), 2);
+        assert!(
+            session.clock_offset_ms() > 4_000,
+            "offset {}",
+            session.clock_offset_ms()
+        );
+        assert_eq!(session.logon_rejection(), None);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_persistent_skew_is_typed_after_one_resample() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) =
+            ApiSession::connect(config, material_with_key("skewed-forever"));
+
+        let failure = session.logon().await.unwrap_err();
+        let ApiFailure::LogonRejected { reason, error } = failure else {
+            panic!("expected a typed logon rejection, got {failure:?}");
+        };
+        assert_eq!(reason, LogonReason::Timestamp);
+        assert_eq!(error.code, Some(-1021));
+        assert_eq!(counters.logon_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(session.state(), SessionState::Connected);
+        assert_eq!(session.logon_rejection(), None);
+
+        let again = session.logon().await.unwrap_err();
+        assert!(matches!(
+            again,
+            ApiFailure::LogonRejected {
+                reason: LogonReason::Timestamp,
+                ..
+            }
+        ));
+        assert_eq!(counters.logon_attempts.load(Ordering::Relaxed), 4);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_bad_signature_and_a_bad_key_format_are_typed_and_final() {
+        for (key, reason, code) in [
+            ("bad-sig", LogonReason::Signature, -1022),
+            ("bad-fmt", LogonReason::KeyFormat, -2014),
+            ("rejected", LogonReason::KeyRejected, -2015),
+        ] {
+            let (endpoint, counters) = mock_ws_api_counted().await;
+            let mut config = SessionConfig::new(endpoint);
+            config.request_timeout = Duration::from_millis(800);
+            let (session, _events) = ApiSession::connect(config, material_with_key(key));
+
+            let failure = session.logon().await.unwrap_err();
+            let ApiFailure::LogonRejected { reason: got, error } = failure else {
+                panic!("{key}: expected a typed logon rejection, got {failure:?}");
+            };
+            assert_eq!(got, reason, "{key}");
+            assert_eq!(error.code, Some(code), "{key}");
+            assert!(reason.is_fatal());
+            assert_eq!(session.logon_rejection(), Some(reason), "{key}");
+
+            let repeated = session.logon().await.unwrap_err();
+            assert!(
+                matches!(repeated, ApiFailure::LogonRejected { reason: r, .. } if r == reason),
+                "{key}: {repeated:?}"
+            );
+            assert_eq!(
+                counters.logon_attempts.load(Ordering::Relaxed),
+                1,
+                "{key}: the venue saw one attempt"
+            );
+            assert_eq!(session.state(), SessionState::Connected);
+            session.drain().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_revoked_while_connected_is_not_retried_after_a_reconnect() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(400);
+        let (session, _events) =
+            ApiSession::connect(config, material_with_key("revoked"));
+        session.logon().await.unwrap();
+        assert_eq!(counters.logons.load(Ordering::Relaxed), 1);
+
+        let _ = session
+            .call("disconnect.me", Map::new(), Security::Public)
+            .await;
+        let rejected = wait_until(Duration::from_secs(8), || {
+            session.generation() >= 2 && session.logon_rejection().is_some()
+        })
+        .await;
+        assert!(
+            rejected,
+            "state {:?} generation {} rejection {:?}",
+            session.state(),
+            session.generation(),
+            session.logon_rejection()
+        );
+        assert_eq!(session.logon_rejection(), Some(LogonReason::KeyRejected));
+        assert_eq!(counters.logon_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(session.state(), SessionState::Connected);
+
+        let _ = session
+            .call("disconnect.me", Map::new(), Security::Public)
+            .await;
+        let reconnected =
+            wait_until(Duration::from_secs(8), || session.generation() >= 3).await;
+        assert!(reconnected, "generation {}", session.generation());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            counters.logon_attempts.load(Ordering::Relaxed),
+            2,
+            "no logon with rejected material after the second reconnect"
+        );
+        assert_eq!(session.state(), SessionState::Connected);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_recovers_own_orders_from_the_venue() {
+        use crate::framework::private::request::{Side, TimeInForce};
+        use crate::framework::private::status::{OwnOrder, OwnOrderState};
+        use crate::framework::private::store::OwnOrderStore;
+
+        let one = "1".parse::<Decimal>().unwrap();
+        let intent = |id: &str| {
+            NewOrder::limit(
+                "RECOVER",
+                Side::Buy,
+                one,
+                "100".parse::<Decimal>().unwrap(),
+                TimeInForce::Gtc,
+            )
+            .with_client_order_id(id)
+        };
+        let mut kept = OwnOrder::intended(intent("kept-1"), "kept-1");
+        kept.mark_sent();
+        let mut gone = OwnOrder::intended(intent("gone-2"), "gone-2");
+        gone.mark_sent();
+        let ghost = OwnOrder::intended(intent("ghost-3"), "ghost-3");
+        let mut done = OwnOrder::intended(intent("done-4"), "done-4");
+        done.state = OwnOrderState::Done;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = OwnOrderStore::new(dir.path().join("own_orders.json"));
+        store.save(&[kept, gone, ghost, done]).unwrap();
+        let mut orders = store.load().unwrap();
+        assert_eq!(orders.len(), 4);
+
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+
+        let recovery = session.recover_orders(&mut orders).await.unwrap();
+        assert_eq!(recovery.resolved, 2);
+        assert_eq!(recovery.returned, vec!["ghost-3".to_string()]);
+        assert_eq!(recovery.orphans.len(), 1);
+        assert_eq!(recovery.orphans[0].client_order_id, "orphan-9");
+
+        assert_eq!(orders[0].state, OwnOrderState::Resting);
+        assert_eq!(orders[0].order_id, Some(11));
+        assert_eq!(orders[1].state, OwnOrderState::Done);
+        assert_eq!(orders[1].order_id, Some(22));
+        assert_eq!(orders[1].filled_qty, one);
+        assert_eq!(orders[2].state, OwnOrderState::Intended);
+        assert_eq!(orders[2].order_id, None);
+        assert_eq!(orders[3].state, OwnOrderState::Done);
+
+        store.save(&orders).unwrap();
+        assert_eq!(store.load().unwrap(), orders);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn account_consistency_measures_a_fresh_snapshot_against_the_derived_state() {
+        use crate::framework::private::status::{
+            AccountEvent, AccountPosition, AssetBalance,
+        };
+
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+
+        let mut account = AccountState::default();
+        let snapshot = session.account_status(true).await.unwrap();
+        account.apply_snapshot(&snapshot, true);
+        let clean = session
+            .account_consistency(&mut account, |_| Decimal::ZERO)
+            .await
+            .unwrap();
+        assert!(clean.is_consistent(), "{clean:?}");
+        assert_eq!(clean.compared, 2);
+
+        account.apply_event(&AccountEvent::Position(AccountPosition {
+            event_time: now_ms() + 1,
+            update_time: now_ms(),
+            balances: vec![AssetBalance {
+                asset: "USDT".into(),
+                free: "999".parse().unwrap(),
+                locked: Decimal::ZERO,
+            }],
+        }));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let drifted = session
+            .account_consistency(&mut account, |_| Decimal::ZERO)
+            .await
+            .unwrap();
+        assert!(drifted.comparable && drifted.incident, "{drifted:?}");
+        assert_eq!(drifted.drifts[0].asset, "USDT");
+        assert_eq!(drifted.drifts[0].difference, Decimal::ONE);
+        assert_eq!(account.kind, AccountStateKind::Stale);
+        assert_eq!(account.incidents, 1);
         session.drain().await;
     }
 

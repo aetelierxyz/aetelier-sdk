@@ -95,7 +95,7 @@ Runtime: as requested.
 
 ## private_smoke — one signed round trip on Spot Testnet
 
-Needs the `private` feature and two environment variables: the API key, and the Ed25519 private key as PKCS#8 PEM text or a path to the PEM file, both registered on the Spot Testnet. Nothing is printed from either. The run syncs the clock, logs on, subscribes to account events, reads the symbol's filters and last price, tests and places a LIMIT BUY at half the last price for the smallest notional, waits for its `NEW` report, cancels it, waits for `CANCELED`, logs out and drains. Exit code 0 means every step passed.
+Needs the `private` feature and two environment variables: the API key, and the Ed25519 private key as PKCS#8 PEM text or a path to the PEM file, both registered on the Spot Testnet. Nothing is printed from either. The run syncs the clock, logs on, subscribes to account events, takes the account snapshot, reads the symbol's filters and last price, tests and places a LIMIT BUY inside the bid band for the smallest notional, waits for its `NEW` report, cancels it, waits for `CANCELED`, lets the remaining account events settle, compares a fresh snapshot with the event-derived balances (`account consistency`: a drift fails the run), logs out and drains. Exit code 0 means every step passed.
 
 ```
 BINANCE_TESTNET_API_KEY=<key> BINANCE_TESTNET_ED25519_KEY=<pem or path> cargo run -p aetelier-connect --example private_smoke --features private -- --symbol BTCUSDT

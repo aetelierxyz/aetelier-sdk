@@ -51,20 +51,27 @@ Fixtures and their provenance: `aetelier-connect/datasets/README.md`. The
 
 The `private` feature of `aetelier-connect` (off by default, `aetelier-sdk/private`
 re-exports it) is a signed client library for a venue's private WebSocket API:
-`framework::private::{sign, api, session, request, status}`. First venue: Binance
-Spot. It signs with Ed25519 (`session.logon`) or HMAC-SHA-256, correlates
+`framework::private::{sign, api, session, request, status, store}`. First venue:
+Binance Spot. It signs with Ed25519 (`session.logon`) or HMAC-SHA-256, correlates
 requests by id, restores logon and account-event subscription after a
 reconnect, types orders, cancels, cancel-replace, amend, queries, execution
 reports and account state, and checks a symbol's filters before a send. Its state
 is a `watch` channel (`state_changes`), a 418 ban holds the reconnect until
 `retryAfter`, a lost account-event subscription is restored, a planned cut is
 drained first while new requests wait for the next connection, and `close_all`
-confirms a sweep through `openOrders.status`.
+confirms a sweep through `openOrders.status`. A rejected logon is typed
+(`ApiFailure::LogonRejected`, `LogonReason`): -1021 re-samples the clock once,
+-1022, -2014 and -2015 are final for the key material. `AccountState::check_consistency`
+compares a fresh snapshot with the event-derived balances and counts a drift as an
+incident that forces `Stale`. `OwnOrderStore` persists own orders as `own_orders.v1`
+at a path the caller chooses, and `recover_orders` resolves them after a restart from
+`openOrders.status` and `order.status`.
 
 Key material enters only through environment variables named in the
 configuration (`KeyEnv`), is zeroized and never printed. The library holds no
-keys, stores no orders, and no hosted aetelier service calls it: execution runs
-in the user's own process.
+keys, keeps no orders unless the caller points `OwnOrderStore` at a file of their
+own, and no hosted aetelier service calls it: execution runs in the user's own
+process.
 
 A live check against the Spot Testnet, with the user's own Testnet key:
 
