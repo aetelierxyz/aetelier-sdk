@@ -114,4 +114,41 @@ mod tests {
         let err = Liquidation::builder().build().unwrap_err();
         assert_eq!(err, BuildError::MissingField("ts"));
     }
+
+    #[test]
+    fn an_amount_that_is_not_a_number_is_refused() {
+        let err = Liquidation::builder()
+            .ts(1)
+            .pair(TradingPair::new("X", "USDT"))
+            .side(TradeSide::Sell)
+            .amount(f64::NAN)
+            .price(1.0)
+            .exchange("e".into())
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BuildError::InvalidField {
+                field: "amount",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_infinite_price_is_refused() {
+        let err = Liquidation::builder()
+            .ts(1)
+            .pair(TradingPair::new("X", "USDT"))
+            .side(TradeSide::Sell)
+            .amount(1.0)
+            .price(f64::NEG_INFINITY)
+            .exchange("e".into())
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BuildError::InvalidField { field: "price", .. }
+        ));
+    }
 }

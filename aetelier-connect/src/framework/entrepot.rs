@@ -140,7 +140,9 @@ impl LineDecoder for HyperliquidArchiveLines {
         let local_ts_us =
             chrono::NaiveDateTime::parse_from_str(parsed.time, "%Y-%m-%dT%H:%M:%S%.f")
                 .ok()
-                .map(|dt| dt.and_utc().timestamp_micros() as u64);
+                .map(|dt| {
+                    crate::framework::model::venue_epoch(dt.and_utc().timestamp_micros())
+                });
         Ok(DecodedLine {
             events,
             local_ts_us,
@@ -463,7 +465,7 @@ async fn emit_ctx_rows(
             tracing::warn!(key, "entrepot.ctx_bad_timestamp");
             continue;
         };
-        let ts_us = ts.timestamp_micros() as u64;
+        let ts_us = crate::framework::model::venue_epoch(ts.timestamp_micros());
         let Some(pair) = ENTREPOT_HYPERLIQUID_PROFILE.symbol_codec.decode(coin) else {
             metrics.add_dropped_frames(1);
             continue;

@@ -12,6 +12,7 @@ entry is edited only to correct a factual error, never to restate its scope.
 - 2026-11-30 · `feature/private-session-hardening` (#37) — the private session waits for the venue penalty gate before a reconnect, publishes its state as a `watch` channel that marks the account state stale, and `close_all` confirms a sweep through `openOrders.status`.
 - 2026-12-01 · `feature/private-session-hardening-2` (#38) — the private session restores a lost account-event subscription, drains before a planned cut while new requests wait for the next connection, models `PERCENT_PRICE_BY_SIDE`, and the smoke example measures both cancel-replace shapes on the Testnet.
 - 2026-12-01 · `feature/private-session-hardening-3` (#39) — typed `session.logon` rejections (a clock skew re-sampled once, a rejected key final for the material), account consistency measured against a fresh snapshot with counted incidents, `own_orders.v1` persistence with recovery from the venue after a restart.
+- 2026-12-01 · `chore/hygiene-hardening` (#40) — production code under a crate-root lint block with no `unwrap()`, rustls in place of OpenSSL for `reqwest`, a pre-epoch venue time read as absent and counted, non-finite builder values refused, release binaries attested with `SHA256SUMS` and an SBOM, CI actions pinned with a `hygiene` job and a nightly `live` run, benches and property tests added.
 
 ### Added
 
@@ -25,6 +26,13 @@ entry is edited only to correct a factual error, never to restate its scope.
 - `SymbolFilters` reads `PERCENT_PRICE_BY_SIDE` (and the legacy `PERCENT_PRICE`) into `PercentPriceBySide`; `check` keeps a limit price inside the side's band around the caller's reference price (`FilterViolation::PercentPrice`), and `private_smoke` prices its order inside that band (measured 2026-12-01: the Testnet rejects a bid at half the last price with -1013 `PERCENT_PRICE_BY_SIDE`).
 - `ApiSession::state_changes`: a `watch::Receiver<SessionState>` that follows the session; `AccountState::apply_session_state` marks the account `Stale` on any state but `Subscribed`, so a balance is trusted again only after a snapshot taken while subscribed.
 - `ApiSession::close_all` and `CloseAll`: cancels a symbol's open orders, confirms through `openOrders.status`, repeats once when orders remain, and reports the canceled and the remaining orders; a venue answer of -2011 counts as nothing to cancel.
+- `live` workflow: a nightly run at 04:23 UTC, also on `workflow_dispatch`, of the five `#[ignore]` live suites with `cargo test --workspace --tests --no-fail-fast -- --ignored`; it stays outside `ci-green`.
+- CI job `hygiene`: `typos` (words and paths in `typos.toml`) and `cargo machete --with-metadata`; `ci-green` waits for it.
+- `release` workflow: every binary of a tag push is attested with `actions/attest`, and a `checksums` job attaches `SHA256SUMS` and `aetelier-sdk-<tag>.cdx.json`, a CycloneDX 1.5 SBOM of `aetelier-sdk` with `parquet,grpc` for all targets; `AGENTS.md` lists the two verification commands.
+- `aetelier-entrepot` README: two usage examples that compile as doc tests, an anonymous S3 listing and fetch and an LZ4 archive decode.
+- `try_f64_to_decimal`: the fallible twin of `f64_to_decimal`, `None` for NaN, an infinity or a value past the `Decimal` range.
+- Benchmarks under `cargo bench -p aetelier-connect`, both on the committed Binance capture: `binance_decode` (decode, and decode plus normalize, for Trade and depth frames) and `binance_orderbook` (seed from the REST snapshot, apply the recorded deltas).
+- Property tests: the orderbook delta engine against a reference model after every frame (`aetelier-types`), and every exchange adapter's replay path fed arbitrary text, arbitrary JSON and cut or altered Binance frames without a panic (`aetelier-connect`).
 
 ### Changed
 
@@ -32,6 +40,24 @@ entry is edited only to correct a factual error, never to restate its scope.
 - `ApiHooks` is built with `ApiHooks::new(endpoint)`; its struct literal gained a private field.
 - `logout` and `unsubscribe_events` clear the desired logon and subscription before the request leaves, so a terminating event that arrives first is not answered with a new subscription.
 - The private session supervisor waits for the venue's penalty gate before a reconnect, so a 418 ban keeps the socket closed until `retryAfter`; every 429 or 418 response arms the gate and every `rateLimits` array feeds the budget, even when the request that caused it had already timed out.
+- The workspace `reqwest` dependency drops `default-tls` for `rustls-tls` (`charset`, `http2` and `system-proxy` stay on): every `reqwest` 0.12 client, the `aetelier-entrepot` S3 client and the venue REST clients included, now uses rustls with the bundled `webpki-roots` set and no longer reads the system trust store.
+- `openssl`, `openssl-sys`, `openssl-macros`, `native-tls`, `tokio-native-tls`, `hyper-tls`, `foreign-types`, `foreign-types-shared` and `vcpkg` leave `Cargo.lock`; no target depends on OpenSSL.
+- `[profile.release]` sets `lto = "thin"` and `codegen-units = 1`, which applies to `cargo build --release`, the `release` workflow and the `serve` Dockerfiles.
+- The five hyperliquid manifests at the repository root (`entrepot-BTC-20230916-20260801.toml`, `entrepot-test-1d.toml`, `equity-basket-1h.toml`, `equity-basket-standing.toml`, `equity-live-test.toml`) moved to `aetelier-sdk/configs/`, contents unchanged; pass the new path to `--config`.
+- Crate `keywords` are `crypto`, `exchange`, `market-data`, `orderbook`, `trading` (were `framework`, `machine-learning`, `math`), and `categories` are set per crate in place of `development-tools` and `simulation`; `aetelier-telemetry` keeps its own lists.
+- The README Rust badge reads 1.99+, the `rust-version` the workspace declares (was 1.88+).
+- The 12 builder structs (`TradeBuilder`, `OrderBuilder`, `WssClientBuilder`, `HttpClientBuilder` and the rest) are `#[must_use]`: a builder dropped without `build()` raises `unused_must_use`.
+- `TradeBuilder::build` and `LiquidationBuilder::build` return `BuildError::InvalidField` when `amount` or `price` is NaN, infinite or past the `Decimal` range; such a value was stored as 0.
+- No crate enables `tokio/full`: each names the features it uses, `aetelier-connect` keeps `parking_lot`, and the workspace no longer turns on `fs`, `io-std` or `process`.
+- Unused dependencies are removed: `csv`, `thiserror` and `toml` from `aetelier-io`; `tracing`, `tracing-opentelemetry` and the dev `serde_json` from `aetelier-telemetry`, where `tokio` becomes a dev-dependency; `serde-wasm-bindgen` from the `wasm` feature of `aetelier-types`.
+- `documentation` in the five manifests that named docs.rs points at <https://aetelier.xyz/docs/sdk/>; docs.rs holds only the `0.0.0` placeholders.
+- Every workflow action is pinned by commit SHA and every job sets `timeout-minutes` (5 to 60).
+- The 35 unit tests of `framework/runtime.rs` live in `framework/runtime/tests.rs`; the module path `framework::runtime::tests` is the same.
+- The BitMEX live test of `aetelier-entrepot` is removed: `public.bitmex.com` no longer serves anonymous S3 requests, and the offline S3 unit test names a neutral bucket.
+- Production code is held to more lints through a crate-root block on every library and binary root: `clippy::unwrap_used`, `clippy::panic`, `clippy::dbg_macro`, `clippy::todo`, `clippy::unimplemented`, `clippy::cast_lossless` and `unreachable_pub`; tests, examples and benches are outside it, and `CONTRIBUTING.md` shows the block.
+- The 12 `unwrap()` calls in production code are gone: `Orderbook::delete_order`, `insert_order` and `modify_order` return `OrderbookError::LevelNotFound` where they could panic, `wall_clock_us` returns 0 for a clock before the epoch, and `BufferedSink` keeps its snapshot buffer after a poisoned lock.
+- A venue or archive timestamp before the Unix epoch reads as absent (0) where it wrapped to a far-future value, at the ten places that cast `timestamp_micros()` or `timestamp_millis()` to `u64`.
+- Each such timestamp is counted process-wide, read through `framework::clamped_venue_times()`, and logged as `venue_time.negative_clamped` at counts 1, 2, 4, 8 and so on.
 
 ## v0.1.3 — 2026-11-29
 

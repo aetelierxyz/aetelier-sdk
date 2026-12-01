@@ -210,7 +210,7 @@ impl MarketAggregate {
             match snap.funding_rate.last() {
                 Some(fr) => {
                     let rate = decimal_to_f64(fr.funding_rate);
-                    let settlements_per_year = 8760.0 / fr.interval_hours as f64;
+                    let settlements_per_year = 8760.0 / f64::from(fr.interval_hours);
                     let annualized = rate * settlements_per_year;
                     let delta = if fr.next_funding_ts_us > 0 {
                         fr.next_funding_ts_us as i64 - fr.effective_ts_us() as i64

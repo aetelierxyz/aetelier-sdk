@@ -858,7 +858,10 @@ impl OutputSink for BufferedSink {
     fn emit_snapshot(&self, snapshot: &MarketSnapshot) -> anyhow::Result<()> {
         self.events_emitted.fetch_add(1, Ordering::Relaxed);
         let snapshot = self.strip_undeclared(snapshot);
-        let mut buf = self.snapshot_buffer.lock().unwrap();
+        let mut buf = self
+            .snapshot_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if buf.len() >= MAX_BUFFERED_SNAPSHOTS {
             // A sustained flush outage would otherwise grow the buffer without
             // bound — shed the oldest batch and count it, loudly.
@@ -906,7 +909,10 @@ impl OutputSink for BufferedSink {
     }
 
     fn flush(&self) -> anyhow::Result<()> {
-        let mut buf = self.snapshot_buffer.lock().unwrap();
+        let mut buf = self
+            .snapshot_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if buf.is_empty() {
             return Ok(());
         }
@@ -934,7 +940,7 @@ impl OutputSink for BufferedSink {
         self.bytes_written
             .fetch_add(report.bytes_written, Ordering::Relaxed);
         self.files_written
-            .fetch_add(report.files_written as u64, Ordering::Relaxed);
+            .fetch_add(u64::from(report.files_written), Ordering::Relaxed);
 
         let total_bytes = self.bytes_written.load(Ordering::Relaxed);
         let total_files = self.files_written.load(Ordering::Relaxed);

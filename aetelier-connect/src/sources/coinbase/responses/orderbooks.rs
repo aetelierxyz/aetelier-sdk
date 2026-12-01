@@ -45,7 +45,7 @@ impl CoinbaseOrderbookResponse {
     /// fails to parse).
     pub fn timestamp_us(&self) -> u64 {
         chrono::DateTime::parse_from_rfc3339(&self.timestamp)
-            .map(|dt| dt.timestamp_micros() as u64)
+            .map(|dt| crate::framework::model::venue_epoch(dt.timestamp_micros()))
             .unwrap_or(0)
     }
 

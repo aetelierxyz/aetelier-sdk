@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::TimestampUs;
-use crate::orderbooks::f64_to_decimal;
+use crate::orderbooks::{f64_to_decimal, try_f64_to_decimal};
 use crate::trading_pair::TradingPair;
 
 /// Taker side of a trade or liquidation.
@@ -221,6 +221,7 @@ impl Trade {
 ///     .expect("all fields set");
 /// ```
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct TradeBuilder {
     /// Exchange trade (match) time in Unix microseconds.
     pub source_trade_ts_us: Option<u64>,
@@ -304,7 +305,7 @@ impl TradeBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`BuildError`] if any required field is missing.
+    /// Returns [`BuildError`] if a field is missing or `amount`/`price` is not a decimal.
     pub fn build(self) -> Result<Trade, BuildError> {
         let source_trade_ts_us = self
             .source_trade_ts_us
@@ -324,8 +325,10 @@ impl TradeBuilder {
             side,
             // The builder accepts f64 for call-site convenience (venue
             // normalizers parse wire values as f64).
-            amount: f64_to_decimal(amount),
-            price: f64_to_decimal(price),
+            amount: try_f64_to_decimal(amount)
+                .ok_or_else(|| BuildError::not_decimal("amount", amount))?,
+            price: try_f64_to_decimal(price)
+                .ok_or_else(|| BuildError::not_decimal("price", price))?,
             exchange,
             id,
             origin: TradeOrigin::default(),
@@ -385,7 +388,7 @@ impl TradeFingerprint {
         let mut h = OFFSET;
         let mut eat = |bytes: &[u8]| {
             for b in bytes {
-                h ^= *b as u64;
+                h ^= u64::from(*b);
                 h = h.wrapping_mul(PRIME);
             }
         };

@@ -12,6 +12,18 @@
 //! | `parquet` | Enables Apache Parquet I/O (adds `arrow` + `parquet` deps). |
 //! | `connect` | Enables the `FlushToParquet` extension trait for `MarketSynchronizer`. |
 
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_lossless,
+        clippy::dbg_macro,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used,
+        unreachable_pub
+    )
+)]
 #![allow(clippy::large_enum_variant)]
 #![allow(clippy::too_many_arguments)]
 
@@ -26,12 +38,12 @@ pub(crate) mod parquet_err {
     use aetelier_types::errors::PersistError;
 
     #[inline]
-    pub fn from_arrow(e: arrow::error::ArrowError) -> PersistError {
+    pub(crate) fn from_arrow(e: arrow::error::ArrowError) -> PersistError {
         PersistError::Parse(e.to_string())
     }
 
     #[inline]
-    pub fn from_parquet(e: parquet::errors::ParquetError) -> PersistError {
+    pub(crate) fn from_parquet(e: parquet::errors::ParquetError) -> PersistError {
         PersistError::Parse(e.to_string())
     }
 }

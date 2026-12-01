@@ -25,8 +25,9 @@ jobs:
   gates:
     name: fmt + clippy + tests (x86_64-unknown-linux-gnu)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - id: toolchain
         shell: bash
@@ -41,10 +42,10 @@ jobs:
           done
       - name: install rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo fmt (blocking)
         run: cargo fmt --all -- --check
@@ -78,6 +79,7 @@ jobs:
   portability:
     name: build + test (${{ matrix.triple }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -87,14 +89,14 @@ jobs:
           - runner: macos-15
             triple: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: install rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.triple }}
 
@@ -123,14 +125,15 @@ jobs:
   features:
     name: per-crate feature matrix
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: install rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-hack
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo hack check (each feature per crate)
         run: cargo hack check --locked --workspace --each-feature
@@ -141,33 +144,53 @@ jobs:
   msrv:
     name: MSRV (1.99.0)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: install rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo check on the declared rust-version
         run: cargo check --locked --workspace
 
   deny:
     name: cargo deny (advisories + licenses + bans + sources)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: install rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-deny
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo deny check
         run: cargo deny --features aetelier-sdk/parquet,aetelier-sdk/grpc check advisories bans licenses sources
+
+  hygiene:
+    name: typos + unused dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: install rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: typos,cargo-machete
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: typos
+        run: typos
+      - name: cargo machete
+        run: cargo machete --with-metadata
 
   ci-green:
     name: ci-green
     if: always()
-    needs: [gates, portability, features, msrv, deny]
+    needs: [gates, portability, features, msrv, deny, hygiene]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: assert every upstream job succeeded
         run: |
@@ -176,6 +199,7 @@ jobs:
           echo 'features=${{ needs.features.result }}'
           echo 'msrv=${{ needs.msrv.result }}'
           echo 'deny=${{ needs.deny.result }}'
+          echo 'hygiene=${{ needs.hygiene.result }}'
           if ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}; then
             echo "::error::at least one ci job did not succeed"
             exit 1

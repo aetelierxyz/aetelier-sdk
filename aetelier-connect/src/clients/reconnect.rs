@@ -204,15 +204,14 @@ impl ReconnectPolicy {
             CircuitState::HalfOpen => {
                 self.cooldown_duration =
                     (self.cooldown_duration * 2).min(self.max_delay * 8);
-                self.cooldown_until = Some(Instant::now() + self.cooldown_duration);
+                let until = Instant::now() + self.cooldown_duration;
+                self.cooldown_until = Some(until);
                 self.circuit_state = CircuitState::Open;
                 tracing::error!(
                     cooldown_ms = self.cooldown_duration.as_millis() as u64,
                     "reconnect.circuit_reopen"
                 );
-                return ReconnectAction::CircuitOpen {
-                    until: self.cooldown_until.unwrap(),
-                };
+                return ReconnectAction::CircuitOpen { until };
             }
             CircuitState::Closed => {}
         }
@@ -229,7 +228,8 @@ impl ReconnectPolicy {
             && self.consecutive_failures >= max
         {
             self.cooldown_duration = self.max_delay * 4;
-            self.cooldown_until = Some(Instant::now() + self.cooldown_duration);
+            let until = Instant::now() + self.cooldown_duration;
+            self.cooldown_until = Some(until);
             self.circuit_state = CircuitState::Open;
             tracing::error!(
                 attempts = self.consecutive_failures,
@@ -238,9 +238,7 @@ impl ReconnectPolicy {
                 circuit = %self.circuit_state,
                 "reconnect.circuit_open"
             );
-            return ReconnectAction::CircuitOpen {
-                until: self.cooldown_until.unwrap(),
-            };
+            return ReconnectAction::CircuitOpen { until };
         }
 
         let base_ms = self.current_delay.as_millis() as f64 * factor;
@@ -314,6 +312,7 @@ impl ReconnectPolicy {
 /// | `max_delay` | 30 s |
 /// | `max_attempts` | `None` (infinite) |
 /// | `jitter_factor` | 0.5 |
+#[must_use]
 pub struct ReconnectPolicyBuilder {
     initial_delay: Duration,
     max_delay: Duration,

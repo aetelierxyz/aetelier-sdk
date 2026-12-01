@@ -7,6 +7,18 @@
 //! workers, and time-synchronization primitives.  Depends on
 //! [`aetelier_types`] for the canonical data model.
 
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_lossless,
+        clippy::dbg_macro,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used,
+        unreachable_pub
+    )
+)]
 #![allow(clippy::large_enum_variant)]
 #![allow(clippy::too_many_arguments)]
 

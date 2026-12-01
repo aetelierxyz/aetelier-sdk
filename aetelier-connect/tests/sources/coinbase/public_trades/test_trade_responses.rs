@@ -152,6 +152,22 @@ mod tests {
         assert_eq!(trade.timestamp_us(), 0, "invalid timestamp should return 0");
     }
 
+    #[test]
+    fn a_timestamp_before_the_epoch_reads_as_absent_and_is_counted() {
+        let trade = CoinbaseTradeData {
+            trade_id: "1".to_string(),
+            product_id: "BTC-USD".to_string(),
+            price: "100.0".to_string(),
+            size: "1.0".to_string(),
+            side: "BUY".to_string(),
+            time: "0001-01-01T00:00:00Z".to_string(),
+        };
+        let before = aetelier_connect::framework::clamped_venue_times();
+
+        assert_eq!(trade.timestamp_us(), 0);
+        assert!(aetelier_connect::framework::clamped_venue_times() > before);
+    }
+
     // ── Side values match Coinbase API ───────────────────────────────────
 
     #[test]

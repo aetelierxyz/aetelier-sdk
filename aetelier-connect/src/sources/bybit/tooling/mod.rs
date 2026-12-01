@@ -6,9 +6,9 @@
 ///
 /// Creates a topic according to Bybit's nomenclature
 ///
-/// # Paramters
+/// # Parameters
 ///
-/// - `topic`: The name of the dataset or endpoitn to stream from, e.g. ['orderbook'].
+/// - `topic`: The name of the dataset or endpoint to stream from, e.g. ['orderbook'].
 /// - `symbols`: list of symbols, e.g. [`SOLUSDT`, `BTCUSDT`].
 /// - `depths`: Orderbook Depths, accepted ones are these [1, 50, 200, 1000].
 ///

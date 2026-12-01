@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::TimestampUs;
-use crate::orderbooks::f64_to_decimal;
+use crate::orderbooks::{f64_to_decimal, try_f64_to_decimal};
 use crate::trades::TradeSide;
 use crate::trading_pair::TradingPair;
 
@@ -85,6 +85,7 @@ impl Liquidation {
 /// Every field is required.  Calling [`build()`](Self::build) with any
 /// field missing returns `Err(String)` naming the absent field.
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct LiquidationBuilder {
     /// Liquidation timestamp in Unix microseconds.
     pub liquidation_ts_us: Option<u64>,
@@ -159,7 +160,7 @@ impl LiquidationBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`BuildError`] if any required field is missing.
+    /// Returns [`BuildError`] if a field is missing or `amount`/`price` is not a decimal.
     pub fn build(self) -> Result<Liquidation, BuildError> {
         let liquidation_ts_us = self
             .liquidation_ts_us
@@ -175,8 +176,10 @@ impl LiquidationBuilder {
             pair,
             side,
             // Builder accepts f64 for call-site convenience.
-            amount: f64_to_decimal(amount),
-            price: f64_to_decimal(price),
+            amount: try_f64_to_decimal(amount)
+                .ok_or_else(|| BuildError::not_decimal("amount", amount))?,
+            price: try_f64_to_decimal(price)
+                .ok_or_else(|| BuildError::not_decimal("price", price))?,
             exchange,
         })
     }

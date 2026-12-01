@@ -14,6 +14,19 @@
 //! (binance / bitso / coinbase today); venues whose REST retention cannot
 //! repair history exit with an explicit error rather than a silent no-op.
 
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_lossless,
+        clippy::dbg_macro,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used,
+        unreachable_pub
+    )
+)]
+
 use clap::Parser;
 
 #[derive(Parser, Debug)]

@@ -84,7 +84,7 @@ impl KrakenBookResponse {
             sequence: data.checksum,
             // Kraken book entries carry an ISO 8601 `timestamp`.
             source_orderbook_ts_us: chrono::DateTime::parse_from_rfc3339(&data.timestamp)
-                .map(|dt| dt.timestamp_micros() as u64)
+                .map(|dt| crate::framework::model::venue_epoch(dt.timestamp_micros()))
                 .unwrap_or(0),
             local_orderbook_ts_us: 0,
             source_orderbook_rtt_us: 0,

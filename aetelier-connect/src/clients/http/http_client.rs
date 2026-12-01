@@ -46,6 +46,7 @@ pub struct HttpClient {
 ///     .expect("all fields set");
 /// ```
 #[derive(Clone)]
+#[must_use]
 pub struct HttpClientBuilder {
     client: Option<Client>,
     exchange: Option<Exchange>,

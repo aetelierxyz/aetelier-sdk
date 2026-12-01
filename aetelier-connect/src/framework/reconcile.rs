@@ -207,7 +207,7 @@ impl TradesRestFetch for BitsoTradesFetch {
                     &r.created_at,
                     "%Y-%m-%dT%H:%M:%S%z",
                 )
-                .map(|dt| dt.timestamp_millis() as u64)
+                .map(|dt| crate::framework::model::venue_epoch(dt.timestamp_millis()))
                 .unwrap_or(0);
                 out.push(Trade {
                     source_trade_ts_us: epoch_to_us(ts_ms),
@@ -299,7 +299,7 @@ impl TradesRestFetch for CoinbaseTradesFetch {
                     continue;
                 };
                 let ts_us = chrono::DateTime::parse_from_rfc3339(&r.time)
-                    .map(|dt| dt.timestamp_micros() as u64)
+                    .map(|dt| crate::framework::model::venue_epoch(dt.timestamp_micros()))
                     .unwrap_or(0);
                 max_ts_sec = max_ts_sec.max(ts_us / 1_000_000);
                 if out.iter().any(|t| t.id == r.trade_id) {

@@ -139,4 +139,43 @@ mod tests {
         let err = Trade::builder().build().unwrap_err();
         assert_eq!(err, BuildError::MissingField("source_trade_ts_us"));
     }
+
+    #[test]
+    fn a_price_that_is_not_a_number_is_refused() {
+        let err = Trade::builder()
+            .source_trade_ts_us(1)
+            .pair(TradingPair::new("X", "USDT"))
+            .side(TradeSide::Buy)
+            .amount(1.0)
+            .price(f64::NAN)
+            .exchange("e".into())
+            .id("i".into())
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BuildError::InvalidField { field: "price", .. }
+        ));
+    }
+
+    #[test]
+    fn an_infinite_amount_is_refused() {
+        let err = Trade::builder()
+            .source_trade_ts_us(1)
+            .pair(TradingPair::new("X", "USDT"))
+            .side(TradeSide::Buy)
+            .amount(f64::INFINITY)
+            .price(1.0)
+            .exchange("e".into())
+            .id("i".into())
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BuildError::InvalidField {
+                field: "amount",
+                ..
+            }
+        ));
+    }
 }
