@@ -182,6 +182,7 @@ pub enum RequestError {
     MissingQuantity,
     QuantityNotAllowed,
     IcebergNeedsGtc,
+    MissingClientOrderId,
     Filter(FilterViolation),
 }
 
@@ -193,6 +194,9 @@ impl fmt::Display for RequestError {
                 f.write_str("a quote-quantity market order carries no base quantity")
             }
             Self::IcebergNeedsGtc => f.write_str("an iceberg order needs GTC"),
+            Self::MissingClientOrderId => {
+                f.write_str("the order needs a client order id")
+            }
             Self::Filter(v) => write!(f, "filter: {v}"),
         }
     }
@@ -261,6 +265,13 @@ impl NewOrder {
     pub fn with_client_order_id(mut self, id: impl Into<String>) -> Self {
         self.client_order_id = Some(id.into());
         self
+    }
+
+    pub fn require_client_order_id(&self) -> Result<&str, RequestError> {
+        match self.client_order_id.as_deref() {
+            Some(id) if !id.is_empty() => Ok(id),
+            _ => Err(RequestError::MissingClientOrderId),
+        }
     }
 
     pub fn validate(&self) -> Result<(), RequestError> {
@@ -814,22 +825,57 @@ pub struct OrderReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError(pub String);
+pub struct ParseError {
+    pub what: String,
+    pub order_id: Option<u64>,
+    pub client_order_id: Option<String>,
+}
+
+impl ParseError {
+    pub fn new(what: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            order_id: None,
+            client_order_id: None,
+        }
+    }
+
+    fn naming(mut self, answer: &Value) -> Self {
+        self.order_id = integer(answer, "orderId");
+        self.client_order_id = text(answer, "clientOrderId");
+        self
+    }
+}
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unreadable venue payload: {}", self.0)
+        write!(f, "unreadable venue payload: {}", self.what)?;
+        if let Some(order_id) = self.order_id {
+            write!(f, ", order {order_id}")?;
+        }
+        if let Some(client_order_id) = &self.client_order_id {
+            write!(f, ", client id {client_order_id}")?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for ParseError {}
 
 fn required<T>(value: Option<T>, what: &str) -> Result<T, ParseError> {
-    value.ok_or_else(|| ParseError(what.to_string()))
+    value.ok_or_else(|| ParseError::new(what))
 }
 
 impl OrderReport {
     pub fn parse(v: &Value) -> Result<Self, ParseError> {
+        Self::read(v, "origQty", "cummulativeQuoteQty").map_err(|e| e.naming(v))
+    }
+
+    pub fn parse_amended(v: &Value) -> Result<Self, ParseError> {
+        Self::read(v, "qty", "cumulativeQuoteQty").map_err(|e| e.naming(v))
+    }
+
+    fn read(v: &Value, quantity_key: &str, quote_key: &str) -> Result<Self, ParseError> {
         let fills = v
             .get("fills")
             .and_then(|f| f.as_array())
@@ -858,11 +904,10 @@ impl OrderReport {
             time: integer(v, "time"),
             update_time: integer(v, "updateTime"),
             working_time: integer(v, "workingTime"),
-            price: dec(v.get("price")).unwrap_or(Decimal::ZERO),
-            orig_qty: dec(v.get("origQty")).unwrap_or(Decimal::ZERO),
-            executed_qty: dec(v.get("executedQty")).unwrap_or(Decimal::ZERO),
-            cummulative_quote_qty: dec(v.get("cummulativeQuoteQty"))
-                .unwrap_or(Decimal::ZERO),
+            price: required(dec(v.get("price")), "price")?,
+            orig_qty: required(dec(v.get(quantity_key)), quantity_key)?,
+            executed_qty: required(dec(v.get("executedQty")), "executedQty")?,
+            cummulative_quote_qty: required(dec(v.get(quote_key)), quote_key)?,
             status: OrderStatus::parse(&required(text(v, "status"), "status")?),
             time_in_force: text(v, "timeInForce"),
             kind: text(v, "type").unwrap_or_default(),
@@ -880,6 +925,68 @@ impl OrderReport {
             .filter(|item| item.get("orderId").is_some())
             .map(Self::parse)
             .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderAck {
+    pub symbol: String,
+    pub order_id: u64,
+    pub order_list_id: i64,
+    pub client_order_id: String,
+    pub transact_time: Option<u64>,
+}
+
+impl OrderAck {
+    pub fn parse(v: &Value) -> Result<Self, ParseError> {
+        Self::read(v).map_err(|e| e.naming(v))
+    }
+
+    fn read(v: &Value) -> Result<Self, ParseError> {
+        Ok(Self {
+            symbol: required(text(v, "symbol"), "symbol")?,
+            order_id: required(integer(v, "orderId"), "orderId")?,
+            order_list_id: v.get("orderListId").and_then(|o| o.as_i64()).unwrap_or(-1),
+            client_order_id: required(text(v, "clientOrderId"), "clientOrderId")?,
+            transact_time: integer(v, "transactTime"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderAnswer {
+    Ack(OrderAck),
+    Report(OrderReport),
+}
+
+impl OrderAnswer {
+    pub fn parse(v: &Value) -> Result<Self, ParseError> {
+        if v.get("status").is_some() {
+            OrderReport::parse(v).map(Self::Report)
+        } else {
+            OrderAck::parse(v).map(Self::Ack)
+        }
+    }
+
+    pub fn order_id(&self) -> u64 {
+        match self {
+            Self::Ack(ack) => ack.order_id,
+            Self::Report(report) => report.order_id,
+        }
+    }
+
+    pub fn client_order_id(&self) -> &str {
+        match self {
+            Self::Ack(ack) => &ack.client_order_id,
+            Self::Report(report) => &report.client_order_id,
+        }
+    }
+
+    pub fn report(&self) -> Option<&OrderReport> {
+        match self {
+            Self::Ack(_) => None,
+            Self::Report(report) => Some(report),
+        }
     }
 }
 
@@ -976,22 +1083,34 @@ impl TradeFill {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum HalfOutcome {
-    Success(OrderReport),
+pub enum HalfOutcome<T> {
+    Success(T),
     Failure(ApiError),
     NotAttempted,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CancelReplaceOutcome {
-    pub cancel: HalfOutcome,
-    pub new_order: HalfOutcome,
+    pub cancel: HalfOutcome<OrderReport>,
+    pub new_order: HalfOutcome<OrderAnswer>,
 }
 
 impl CancelReplaceOutcome {
     pub fn parse(status: u16, body: &Value) -> Result<Self, ParseError> {
-        let cancel = half(status, body, "cancelResult", "cancelResponse")?;
-        let new_order = half(status, body, "newOrderResult", "newOrderResponse")?;
+        let cancel = half(
+            status,
+            body,
+            "cancelResult",
+            "cancelResponse",
+            OrderReport::parse,
+        )?;
+        let new_order = half(
+            status,
+            body,
+            "newOrderResult",
+            "newOrderResponse",
+            OrderAnswer::parse,
+        )?;
         Ok(Self { cancel, new_order })
     }
 
@@ -1001,16 +1120,17 @@ impl CancelReplaceOutcome {
     }
 }
 
-fn half(
+fn half<T>(
     status: u16,
     body: &Value,
     result_key: &str,
     response_key: &str,
-) -> Result<HalfOutcome, ParseError> {
+    parse: fn(&Value) -> Result<T, ParseError>,
+) -> Result<HalfOutcome<T>, ParseError> {
     let verdict = required(text(body, result_key), result_key)?;
     let response = body.get(response_key).unwrap_or(&Value::Null);
     match verdict.as_str() {
-        "SUCCESS" => OrderReport::parse(response).map(HalfOutcome::Success),
+        "SUCCESS" => parse(response).map(HalfOutcome::Success),
         "FAILURE" => Ok(HalfOutcome::Failure(ApiError {
             status,
             code: response.get("code").and_then(|c| c.as_i64()),
@@ -1019,7 +1139,7 @@ fn half(
             data: None,
         })),
         "NOT_ATTEMPTED" => Ok(HalfOutcome::NotAttempted),
-        other => Err(ParseError(format!("{result_key} {other}"))),
+        other => Err(ParseError::new(format!("{result_key} {other}"))),
     }
 }
 
@@ -1322,6 +1442,149 @@ mod tests {
         assert!(OrderReport::parse(&json!({"orderId": 1})).is_err());
     }
 
+    fn ack() -> Value {
+        json!({
+            "symbol": "BTCUSDT",
+            "orderId": 12569099453u64,
+            "orderListId": -1,
+            "clientOrderId": "4d96324ff9d44481926157ec08158a40",
+            "transactTime": 1660801715639u64
+        })
+    }
+
+    fn amended_order() -> Value {
+        json!({
+            "symbol": "BTCUSDT",
+            "orderId": 12,
+            "orderListId": -1,
+            "origClientOrderId": "my_test_order1",
+            "clientOrderId": "4zR9HFcEq8gM1tWUqPEUHc",
+            "price": "5.00000000",
+            "qty": "5.00000000",
+            "executedQty": "0.00000000",
+            "preventedQty": "0.00000000",
+            "quoteOrderQty": "0.00000000",
+            "cumulativeQuoteQty": "0.00000000",
+            "status": "NEW",
+            "timeInForce": "GTC",
+            "type": "LIMIT",
+            "side": "BUY",
+            "workingTime": 1741923284364u64,
+            "selfTradePreventionMode": "NONE"
+        })
+    }
+
+    #[test]
+    fn an_ack_answer_parses_apart_from_a_report() {
+        let answer = OrderAnswer::parse(&ack()).unwrap();
+        let OrderAnswer::Ack(ref acked) = answer else {
+            panic!("an answer without a status is an ACK");
+        };
+        assert_eq!(acked.symbol, "BTCUSDT");
+        assert_eq!(acked.order_list_id, -1);
+        assert_eq!(acked.transact_time, Some(1_660_801_715_639));
+        assert_eq!(answer.order_id(), 12_569_099_453);
+        assert_eq!(answer.client_order_id(), "4d96324ff9d44481926157ec08158a40");
+        assert!(answer.report().is_none());
+
+        let answer = OrderAnswer::parse(&full_report()).unwrap();
+        assert_eq!(answer.order_id(), 12_569_099_453);
+        assert_eq!(answer.client_order_id(), "4d96324ff9d44481926157ec08158a40");
+        assert_eq!(answer.report().unwrap().status, OrderStatus::Filled);
+
+        let nameless =
+            OrderAnswer::parse(&json!({"symbol": "BTCUSDT", "orderId": 7})).unwrap_err();
+        assert_eq!(nameless.what, "clientOrderId");
+        assert_eq!(nameless.order_id, Some(7));
+        assert_eq!(nameless.client_order_id, None);
+    }
+
+    #[test]
+    fn a_report_without_a_required_decimal_fails_and_names_the_order() {
+        for key in ["price", "origQty", "executedQty", "cummulativeQuoteQty"] {
+            let mut absent = full_report();
+            absent.as_object_mut().unwrap().remove(key);
+            let error = OrderReport::parse(&absent).unwrap_err();
+            assert_eq!(error.what, key);
+            assert_eq!(error.order_id, Some(12_569_099_453));
+            assert_eq!(
+                error.client_order_id.as_deref(),
+                Some("4d96324ff9d44481926157ec08158a40")
+            );
+
+            let mut unreadable = full_report();
+            unreadable[key] = json!("n/a");
+            assert_eq!(OrderReport::parse(&unreadable).unwrap_err().what, key);
+            assert_eq!(OrderAnswer::parse(&unreadable).unwrap_err().what, key);
+        }
+
+        let mut absent = full_report();
+        absent.as_object_mut().unwrap().remove("origQty");
+        assert_eq!(
+            OrderReport::parse(&absent).unwrap_err().to_string(),
+            "unreadable venue payload: origQty, order 12569099453, client id 4d96324ff9d44481926157ec08158a40"
+        );
+        assert_eq!(
+            ParseError::new("array").to_string(),
+            "unreadable venue payload: array"
+        );
+
+        let listed =
+            OrderReport::parse_list(&json!([full_report(), absent])).unwrap_err();
+        assert_eq!(listed.what, "origQty");
+        assert_eq!(listed.order_id, Some(12_569_099_453));
+    }
+
+    #[test]
+    fn an_amended_order_parses_with_its_own_keys() {
+        let report = OrderReport::parse_amended(&amended_order()).unwrap();
+        assert_eq!(report.order_id, 12);
+        assert_eq!(report.client_order_id, "4zR9HFcEq8gM1tWUqPEUHc");
+        assert_eq!(
+            report.orig_client_order_id.as_deref(),
+            Some("my_test_order1")
+        );
+        assert_eq!(report.price, d("5"));
+        assert_eq!(report.orig_qty, d("5"));
+        assert_eq!(report.executed_qty, Decimal::ZERO);
+        assert_eq!(report.cummulative_quote_qty, Decimal::ZERO);
+        assert_eq!(report.status, OrderStatus::New);
+
+        let error = OrderReport::parse(&amended_order()).unwrap_err();
+        assert_eq!(error.what, "origQty");
+        assert_eq!(error.order_id, Some(12));
+        assert_eq!(
+            OrderReport::parse_amended(&full_report()).unwrap_err().what,
+            "qty"
+        );
+    }
+
+    #[test]
+    fn an_order_without_a_client_id_is_named_before_it_is_sent() {
+        let order =
+            NewOrder::limit("BTCUSDT", Side::Buy, d("1"), d("100"), TimeInForce::Gtc);
+        assert_eq!(
+            order.require_client_order_id(),
+            Err(RequestError::MissingClientOrderId)
+        );
+        assert!(order.params().unwrap().get("newClientOrderId").is_none());
+        assert_eq!(
+            order
+                .clone()
+                .with_client_order_id("")
+                .require_client_order_id(),
+            Err(RequestError::MissingClientOrderId)
+        );
+        assert_eq!(
+            order.with_client_order_id("c-1").require_client_order_id(),
+            Ok("c-1")
+        );
+        assert_eq!(
+            RequestError::MissingClientOrderId.to_string(),
+            "the order needs a client order id"
+        );
+    }
+
     #[test]
     fn order_statuses_split_into_working_and_terminal() {
         for s in [
@@ -1376,17 +1639,62 @@ mod tests {
 
     #[test]
     fn cancel_replace_outcomes_parse_both_halves() {
+        let mut canceled = full_report();
+        canceled["orderId"] = json!(1);
+        canceled["clientOrderId"] = json!("a");
+        canceled["status"] = json!("CANCELED");
+        let mut placed = full_report();
+        placed["orderId"] = json!(2);
+        placed["clientOrderId"] = json!("b");
+        placed["status"] = json!("NEW");
         let ok = CancelReplaceOutcome::parse(
             200,
             &json!({
                 "cancelResult": "SUCCESS",
                 "newOrderResult": "SUCCESS",
-                "cancelResponse": {"symbol": "BTCUSDT", "orderId": 1, "clientOrderId": "a", "status": "CANCELED"},
-                "newOrderResponse": {"symbol": "BTCUSDT", "orderId": 2, "clientOrderId": "b", "status": "NEW"}
+                "cancelResponse": canceled.clone(),
+                "newOrderResponse": placed
             }),
         )
         .unwrap();
         assert!(ok.both_succeeded());
+        assert!(
+            matches!(ok.cancel, HalfOutcome::Success(ref r) if r.status == OrderStatus::Canceled)
+        );
+        assert!(
+            matches!(ok.new_order, HalfOutcome::Success(OrderAnswer::Report(ref r)) if r.order_id == 2)
+        );
+
+        let acked = CancelReplaceOutcome::parse(
+            200,
+            &json!({
+                "cancelResult": "SUCCESS",
+                "newOrderResult": "SUCCESS",
+                "cancelResponse": canceled.clone(),
+                "newOrderResponse": ack()
+            }),
+        )
+        .unwrap();
+        assert!(acked.both_succeeded());
+        assert!(
+            matches!(acked.new_order, HalfOutcome::Success(OrderAnswer::Ack(ref a)) if a.order_id == 12_569_099_453)
+        );
+
+        let mut short = canceled;
+        short.as_object_mut().unwrap().remove("executedQty");
+        let error = CancelReplaceOutcome::parse(
+            200,
+            &json!({
+                "cancelResult": "SUCCESS",
+                "newOrderResult": "SUCCESS",
+                "cancelResponse": short,
+                "newOrderResponse": ack()
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(error.what, "executedQty");
+        assert_eq!(error.order_id, Some(1));
+        assert_eq!(error.client_order_id.as_deref(), Some("a"));
 
         let partial = CancelReplaceOutcome::parse(
             409,

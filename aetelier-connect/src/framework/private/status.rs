@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use super::api::ApiEvent;
 use super::request::{
-    AccountSnapshot, CancelReplaceOutcome, HalfOutcome, NewOrder, OrderReport,
-    OrderStatus, Side, dec,
+    AccountSnapshot, CancelReplaceOutcome, HalfOutcome, NewOrder, OrderAck, OrderAnswer,
+    OrderReport, OrderStatus, Side, dec,
 };
 use super::session::SessionState;
 
@@ -251,10 +251,12 @@ pub struct OwnOrder {
 }
 
 impl OwnOrder {
-    pub fn intended(intent: NewOrder, client_order_id: impl Into<String>) -> Self {
+    pub fn intended(mut intent: NewOrder, client_order_id: impl Into<String>) -> Self {
+        let client_order_id = client_order_id.into();
+        intent.client_order_id = Some(client_order_id.clone());
         Self {
             intent,
-            client_order_id: client_order_id.into(),
+            client_order_id,
             state: OwnOrderState::Intended,
             order_id: None,
             status: None,
@@ -322,6 +324,21 @@ impl OwnOrder {
         self.settle(&report.status);
     }
 
+    pub fn apply_ack(&mut self, ack: &OrderAck) {
+        if self.is_terminal() {
+            return;
+        }
+        self.order_id = Some(ack.order_id);
+        self.last_event_time = self.last_event_time.max(ack.transact_time.unwrap_or(0));
+    }
+
+    pub fn apply_answer(&mut self, answer: &OrderAnswer) {
+        match answer {
+            OrderAnswer::Ack(ack) => self.apply_ack(ack),
+            OrderAnswer::Report(report) => self.apply_response(report),
+        }
+    }
+
     pub fn apply_report(&mut self, report: &ExecutionReport) -> bool {
         if report.client_order_id != self.client_order_id
             && report.orig_client_order_id.as_deref()
@@ -385,11 +402,11 @@ impl OwnOrder {
             }
         }
         match &outcome.new_order {
-            HalfOutcome::Success(report) => {
+            HalfOutcome::Success(answer) => {
                 let mut replacement =
                     OwnOrder::intended(self.intent.clone(), new_client_order_id);
                 replacement.state = OwnOrderState::Sent;
-                replacement.apply_response(report);
+                replacement.apply_answer(answer);
                 Some(replacement)
             }
             _ => None,
@@ -872,6 +889,82 @@ mod tests {
         assert_eq!(order.average_price(), Some(d("0.1")));
     }
 
+    fn answer_json(order_id: u64, client_order_id: &str, status: &str) -> Value {
+        json!({
+            "symbol": "ETHBTC", "orderId": order_id, "orderListId": -1,
+            "clientOrderId": client_order_id, "transactTime": 12, "price": "0.10264410",
+            "origQty": "1.00000000", "executedQty": "0.00000000",
+            "cummulativeQuoteQty": "0.00000000", "status": status
+        })
+    }
+
+    fn ack_json(order_id: u64, client_order_id: &str) -> Value {
+        json!({
+            "symbol": "ETHBTC", "orderId": order_id, "orderListId": -1,
+            "clientOrderId": client_order_id, "transactTime": 12
+        })
+    }
+
+    #[test]
+    fn an_own_order_writes_its_id_into_its_intent() {
+        let bare = NewOrder::limit(
+            "ETHBTC",
+            Side::Buy,
+            d("1"),
+            d("0.1026441"),
+            TimeInForce::Gtc,
+        );
+        assert!(bare.require_client_order_id().is_err());
+        let order = OwnOrder::intended(bare, "c-9");
+        assert_eq!(order.client_order_id, "c-9");
+        assert_eq!(order.intent.require_client_order_id(), Ok("c-9"));
+        assert_eq!(order.intent.params().unwrap()["newClientOrderId"], "c-9");
+
+        let renamed = OwnOrder::intended(intent(), "c-10");
+        assert_eq!(renamed.intent.client_order_id.as_deref(), Some("c-10"));
+    }
+
+    #[test]
+    fn an_acknowledged_order_keeps_its_ids_and_waits_for_its_execution_report() {
+        let acked =
+            OrderAnswer::parse(&ack_json(4293153, "mUvoqJxFIILMdfAW5iGSOW")).unwrap();
+        assert!(matches!(acked, OrderAnswer::Ack(_)));
+
+        let mut order = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
+        order.mark_sent();
+        order.apply_answer(&acked);
+        assert_eq!(order.state, OwnOrderState::Sent);
+        assert_eq!(order.order_id, Some(4293153));
+        assert_eq!(order.status, None);
+        assert_eq!(order.filled_qty, Decimal::ZERO);
+        assert_eq!(order.last_event_time, 12);
+        assert!(order.apply_report(&execution("NEW", "NEW", "0", "0", -1, 20)));
+        assert_eq!(order.state, OwnOrderState::Resting);
+        assert_eq!(order.status, Some(OrderStatus::New));
+
+        let mut event_first = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
+        event_first.mark_sent();
+        assert!(event_first.apply_report(&execution("NEW", "NEW", "0", "0", -1, 20)));
+        event_first.apply_answer(&acked);
+        assert_eq!(event_first.state, OwnOrderState::Resting);
+        assert_eq!(event_first.last_event_time, 20);
+
+        let mut expired = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
+        expired.mark_sent();
+        assert!(expired.apply_report(&execution("EXPIRED", "EXPIRED", "0", "0", -1, 20)));
+        expired.order_id = None;
+        expired.apply_answer(&acked);
+        assert_eq!(expired.state, OwnOrderState::Done);
+        assert_eq!(expired.order_id, None, "terminal states absorb");
+
+        let reported = OrderAnswer::parse(&answer_json(7, "c-1", "NEW")).unwrap();
+        let mut full = OwnOrder::intended(intent(), "c-1");
+        full.mark_sent();
+        full.apply_answer(&reported);
+        assert_eq!(full.state, OwnOrderState::Resting);
+        assert_eq!(full.order_id, Some(7));
+    }
+
     #[test]
     fn a_cancel_replace_closes_the_old_instance_and_opens_the_new_one_only_on_success() {
         let mut order = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
@@ -885,8 +978,8 @@ mod tests {
             &json!({
                 "cancelResult": "SUCCESS",
                 "newOrderResult": "SUCCESS",
-                "cancelResponse": {"symbol": "ETHBTC", "orderId": 4293153, "clientOrderId": "c-1", "status": "CANCELED"},
-                "newOrderResponse": {"symbol": "ETHBTC", "orderId": 8, "clientOrderId": "c-2", "status": "NEW"}
+                "cancelResponse": answer_json(4293153, "c-1", "CANCELED"),
+                "newOrderResponse": answer_json(8, "c-2", "NEW")
             }),
         )
         .unwrap();
@@ -895,6 +988,27 @@ mod tests {
         assert_eq!(replacement.state, OwnOrderState::Resting);
         assert_eq!(replacement.order_id, Some(8));
         assert_eq!(replacement.client_order_id, "c-2");
+        assert_eq!(replacement.intent.client_order_id.as_deref(), Some("c-2"));
+
+        let mut acked = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
+        acked.mark_sent();
+        acked.apply_report(&execution("NEW", "NEW", "0", "0", -1, 10));
+        acked.mark_replacing();
+        let with_ack = CancelReplaceOutcome::parse(
+            200,
+            &json!({
+                "cancelResult": "SUCCESS",
+                "newOrderResult": "SUCCESS",
+                "cancelResponse": answer_json(4293153, "c-1", "CANCELED"),
+                "newOrderResponse": ack_json(9, "c-3")
+            }),
+        )
+        .unwrap();
+        let waiting = acked.apply_replace(&with_ack, "c-3").expect("new instance");
+        assert_eq!(acked.state, OwnOrderState::Done);
+        assert_eq!(waiting.state, OwnOrderState::Sent);
+        assert_eq!(waiting.order_id, Some(9));
+        assert_eq!(waiting.status, None);
 
         let mut second = OwnOrder::intended(intent(), "mUvoqJxFIILMdfAW5iGSOW");
         second.mark_sent();
