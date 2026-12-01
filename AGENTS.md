@@ -72,7 +72,13 @@ confirms a sweep through `openOrders.status`. A rejected logon is typed
 compares a fresh snapshot with the event-derived balances and counts a drift as an
 incident that forces `Stale`. `OwnOrderStore` persists own orders as `own_orders.v1`
 at a path the caller chooses, and `recover_orders` resolves them after a restart from
-`openOrders.status` and `order.status`.
+`openOrders.status` and `order.status`. `place_order` returns `OrderAnswer` (`Ack`
+for an answer without a status, `Report` otherwise) and, like `cancel_replace`,
+refuses an order without a client order id (`RequestError::MissingClientOrderId`).
+`OrderReport` requires `price`, `origQty`, `executedQty` and `cummulativeQuoteQty`;
+a `ParseError` carries the order id and the client order id of the answer it could
+not read. `OwnOrder::apply_answer` keeps an order answered with an `ACK` in `Sent`
+until its execution report arrives.
 
 Key material enters only through environment variables named in the
 configuration (`KeyEnv`), is zeroized and never printed. The library holds no

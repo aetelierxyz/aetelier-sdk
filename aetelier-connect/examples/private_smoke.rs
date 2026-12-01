@@ -2,15 +2,16 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use aetelier_connect::framework::private::request::{
-    CancelOrder, CancelReplace, CancelReplaceOutcome, HalfOutcome, NewOrder, OrderRef,
-    OrderStatus, ReplaceMode, Side, SymbolFilters, TimeInForce, dec, decimal_text,
+    AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome, HalfOutcome,
+    NewOrder, OrderAnswer, OrderRef, ReplaceMode, Side, SymbolFilters, TimeInForce, dec,
+    decimal_text,
 };
 use aetelier_connect::framework::private::session::{
-    ApiSession, Security, SessionConfig,
+    ApiSession, OrderFailure, Security, SessionConfig,
 };
 use aetelier_connect::framework::private::sign::{KeyEnv, KeyMaterial};
 use aetelier_connect::framework::private::status::{
-    AccountEvent, AccountState, ExecutionType,
+    AccountEvent, AccountState, ExecutionReport, ExecutionType, OwnOrder, OwnOrderState,
 };
 use rust_decimal::Decimal;
 use serde_json::{Map, json};
@@ -87,9 +88,18 @@ fn ceil_to(value: Decimal, step: Decimal) -> Decimal {
     (value / step).ceil() * step
 }
 
-fn half_text(half: &HalfOutcome) -> String {
+fn answer_text(answer: &OrderAnswer) -> String {
+    match answer {
+        OrderAnswer::Ack(ack) => format!("ACK orderId {}", ack.order_id),
+        OrderAnswer::Report(report) => {
+            format!("orderId {} status {:?}", report.order_id, report.status)
+        }
+    }
+}
+
+fn half_text<T>(half: &HalfOutcome<T>, success: impl Fn(&T) -> String) -> String {
     match half {
-        HalfOutcome::Success(report) => format!("SUCCESS {:?}", report.status),
+        HalfOutcome::Success(answer) => format!("SUCCESS {}", success(answer)),
         HalfOutcome::Failure(error) => format!(
             "FAILURE http {} code {}",
             error.status,
@@ -102,9 +112,28 @@ fn half_text(half: &HalfOutcome) -> String {
 fn halves_text(outcome: &CancelReplaceOutcome) -> String {
     format!(
         "cancel {}, new {}",
-        half_text(&outcome.cancel),
-        half_text(&outcome.new_order)
+        half_text(&outcome.cancel, |report| format!("{:?}", report.status)),
+        half_text(&outcome.new_order, answer_text)
     )
+}
+
+async fn cancel_unread(session: &ApiSession, symbol: &str, failure: &OrderFailure) {
+    let OrderFailure::Parse(unread) = failure else {
+        return;
+    };
+    let by = match (unread.order_id, &unread.client_order_id) {
+        (Some(order_id), _) => OrderRef::Id(order_id),
+        (None, Some(client_order_id)) => OrderRef::ClientId(client_order_id.clone()),
+        (None, None) => return,
+    };
+    step(
+        "order.cancel after an unreadable answer",
+        session
+            .cancel_order(&CancelOrder::new(symbol, by))
+            .await
+            .map(|report| format!("status {:?}", report.status))
+            .map_err(|e| e.to_string()),
+    );
 }
 
 type Events = mpsc::Receiver<aetelier_connect::framework::private::api::ApiEvent>;
@@ -114,7 +143,7 @@ async fn wait_for_report(
     account: &mut AccountState,
     client_order_id: &str,
     wanted: ExecutionType,
-) -> Result<OrderStatus, String> {
+) -> Result<ExecutionReport, String> {
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -134,7 +163,7 @@ async fn wait_for_report(
                 || report.orig_client_order_id.as_deref() == Some(client_order_id))
             && report.execution_type == wanted
         {
-            return Ok(report.status);
+            return Ok(report);
         }
     }
 }
@@ -236,7 +265,7 @@ async fn main() {
 
     let mut info_params = Map::new();
     info_params.insert("symbols".into(), json!([args.symbol]));
-    let filters = match session
+    let (filters, amend_allowed) = match session
         .call("exchangeInfo", info_params, Security::Public)
         .await
     {
@@ -247,10 +276,11 @@ async fn main() {
                 .cloned()
                 .unwrap_or_default();
             let filters = SymbolFilters::from_exchange_info(&symbol);
+            let amend_allowed = symbol["amendAllowed"].as_bool().unwrap_or(false);
             step(
                 "exchangeInfo",
                 Ok(format!(
-                    "price {:?} lot {:?} notional {:?} bid band {:?}",
+                    "price {:?} lot {:?} notional {:?} bid band {:?} amendAllowed {amend_allowed}",
                     filters.price.as_ref().map(|p| decimal_text(p.step)),
                     filters.lot.as_ref().map(|l| decimal_text(l.step)),
                     filters.notional.as_ref().map(|n| decimal_text(n.min)),
@@ -260,7 +290,7 @@ async fn main() {
                         .map(|p| (decimal_text(p.bid_down), decimal_text(p.bid_up)))
                 )),
             );
-            filters
+            (filters, amend_allowed)
         }
         Err(e) => {
             step("exchangeInfo", Err(e.to_string()));
@@ -359,18 +389,13 @@ async fn main() {
         .place_order(&order, Some(&filters), Some(last))
         .await;
     let order_id = match &placed {
-        Ok(report) => {
-            step(
-                "order.place",
-                Ok(format!(
-                    "orderId {} status {:?}",
-                    report.order_id, report.status
-                )),
-            );
-            Some(report.order_id)
+        Ok(answer) => {
+            step("order.place", Ok(answer_text(answer)));
+            Some(answer.order_id())
         }
         Err(e) => {
             step("order.place", Err(e.to_string()));
+            cancel_unread(&session, &args.symbol, e).await;
             None
         }
     };
@@ -386,7 +411,7 @@ async fn main() {
                 ExecutionType::New,
             )
             .await
-            .map(|status| format!("{status:?}")),
+            .map(|report| format!("{:?}", report.status)),
         );
         let mut canceled_by_probe = false;
         if args.probe_cancel_replace {
@@ -488,8 +513,119 @@ async fn main() {
                 ExecutionType::Canceled,
             )
             .await
-            .map(|status| format!("{status:?}")),
+            .map(|report| format!("{:?}", report.status)),
         );
+
+        let maker_id = format!("{client_order_id}m");
+        let mut maker = OwnOrder::intended(
+            NewOrder::limit_maker(
+                args.symbol.clone(),
+                Side::Buy,
+                quantity + quantity,
+                price,
+            ),
+            maker_id.clone(),
+        );
+        maker.mark_sent();
+        match session
+            .place_order(&maker.intent, Some(&filters), Some(last))
+            .await
+        {
+            Ok(answer) => {
+                maker.apply_answer(&answer);
+                step(
+                    "order.place LIMIT_MAKER",
+                    Ok(format!(
+                        "{}, own order {:?}",
+                        answer_text(&answer),
+                        maker.state
+                    )),
+                );
+                all_ok &= step(
+                    "executionReport NEW LIMIT_MAKER",
+                    wait_for_report(
+                        &mut events,
+                        &mut account,
+                        &maker_id,
+                        ExecutionType::New,
+                    )
+                    .await
+                    .and_then(|report| {
+                        maker.apply_report(&report);
+                        if maker.state == OwnOrderState::Resting {
+                            Ok(format!(
+                                "{:?}, own order {:?}",
+                                report.status, maker.state
+                            ))
+                        } else {
+                            Err(format!("own order {:?}", maker.state))
+                        }
+                    }),
+                );
+                if amend_allowed {
+                    all_ok &= step(
+                        "order.amend.keepPriority",
+                        session
+                            .amend_keep_priority(&AmendKeepPriority {
+                                symbol: args.symbol.clone(),
+                                by: OrderRef::Id(answer.order_id()),
+                                new_qty: quantity,
+                                new_client_order_id: Some(maker_id.clone()),
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|amended| {
+                                if amended.orig_qty == quantity {
+                                    Ok(format!(
+                                        "qty {} cumulativeQuoteQty {} status {:?}",
+                                        decimal_text(amended.orig_qty),
+                                        decimal_text(amended.cummulative_quote_qty),
+                                        amended.status
+                                    ))
+                                } else {
+                                    Err(format!(
+                                        "qty {} after an amend to {}",
+                                        decimal_text(amended.orig_qty),
+                                        decimal_text(quantity)
+                                    ))
+                                }
+                            }),
+                    );
+                } else {
+                    step(
+                        "order.amend.keepPriority",
+                        Ok("skipped, the symbol has amendAllowed false".to_string()),
+                    );
+                }
+                all_ok &= step(
+                    "order.cancel LIMIT_MAKER",
+                    session
+                        .cancel_order(&CancelOrder::new(
+                            args.symbol.clone(),
+                            OrderRef::Id(answer.order_id()),
+                        ))
+                        .await
+                        .map(|report| format!("status {:?}", report.status))
+                        .map_err(|e| e.to_string()),
+                );
+                all_ok &= step(
+                    "executionReport CANCELED LIMIT_MAKER",
+                    wait_for_report(
+                        &mut events,
+                        &mut account,
+                        &maker_id,
+                        ExecutionType::Canceled,
+                    )
+                    .await
+                    .map(|report| format!("{:?}", report.status)),
+                );
+            }
+            Err(e) => {
+                all_ok = false;
+                step("order.place LIMIT_MAKER", Err(e.to_string()));
+                cancel_unread(&session, &args.symbol, &e).await;
+            }
+        }
         all_ok &= step(
             "openOrders.status",
             session

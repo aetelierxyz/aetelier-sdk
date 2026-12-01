@@ -18,7 +18,8 @@ use super::api::{
 use super::budget::{Admission, RequestBudget, WindowUsage, method_cost};
 use super::request::{
     AccountSnapshot, AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome,
-    NewOrder, OrderRef, OrderReport, ParseError, RequestError, SymbolFilters, TradeFill,
+    NewOrder, OrderAnswer, OrderRef, OrderReport, ParseError, RequestError,
+    SymbolFilters, TradeFill,
 };
 use super::sign::{KeyKind, KeyMaterial, canonical_ws_payload};
 use super::status::{AccountState, Consistency};
@@ -895,7 +896,8 @@ impl ApiSession {
         order: &NewOrder,
         filters: Option<&SymbolFilters>,
         reference_price: Option<Decimal>,
-    ) -> Result<OrderReport, OrderFailure> {
+    ) -> Result<OrderAnswer, OrderFailure> {
+        order.require_client_order_id()?;
         if let Some(filters) = filters {
             filters
                 .check(order, reference_price)
@@ -903,7 +905,7 @@ impl ApiSession {
         }
         let params = order.params()?;
         let result = self.call("order.place", params, Security::Signed).await?;
-        Ok(OrderReport::parse(&result)?)
+        Ok(OrderAnswer::parse(&result)?)
     }
 
     pub async fn test_order(&self, order: &NewOrder) -> Result<Value, OrderFailure> {
@@ -961,6 +963,7 @@ impl ApiSession {
         filters: Option<&SymbolFilters>,
         reference_price: Option<Decimal>,
     ) -> Result<CancelReplaceOutcome, OrderFailure> {
+        replace.new_order.require_client_order_id()?;
         if let Some(filters) = filters {
             filters
                 .check(&replace.new_order, reference_price)
@@ -977,7 +980,7 @@ impl ApiSession {
         };
         if body.get("cancelResult").is_none() {
             return match response.into_result() {
-                Ok(_) => Err(OrderFailure::Parse(ParseError("cancelResult".into()))),
+                Ok(_) => Err(OrderFailure::Parse(ParseError::new("cancelResult"))),
                 Err(error) => Err(OrderFailure::Api(ApiFailure::Rejected(error))),
             };
         }
@@ -993,8 +996,8 @@ impl ApiSession {
             .await?;
         let amended = result
             .get("amendedOrder")
-            .ok_or_else(|| ParseError("amendedOrder".into()))?;
-        Ok(OrderReport::parse(amended)?)
+            .ok_or_else(|| ParseError::new("amendedOrder"))?;
+        Ok(OrderReport::parse_amended(amended)?)
     }
 
     pub async fn order_status(
@@ -1127,7 +1130,7 @@ mod tests {
             "origClientOrderId": params.get("origClientOrderId").cloned().unwrap_or(Value::Null),
             "transactTime": now_ms(),
             "price": params.get("price").cloned().unwrap_or(json!("100.00")),
-            "origQty": params.get("newQty").or(params.get("quantity")).cloned().unwrap_or(json!("1.000")),
+            "origQty": params.get("quantity").cloned().unwrap_or(json!("1.000")),
             "executedQty": executed,
             "cummulativeQuoteQty": "0.00000000",
             "status": status,
@@ -1136,6 +1139,48 @@ mod tests {
             "side": params.get("side").cloned().unwrap_or(json!("BUY")),
             "workingTime": now_ms(),
             "fills": [],
+            "selfTradePreventionMode": "NONE"
+        })
+    }
+
+    fn ack(params: &Value, order_id: u64) -> Value {
+        json!({
+            "symbol": params.get("symbol").cloned().unwrap_or(json!("BTCUSDT")),
+            "orderId": order_id,
+            "orderListId": -1,
+            "clientOrderId": params.get("newClientOrderId").cloned().unwrap_or(json!("srv-1")),
+            "transactTime": now_ms()
+        })
+    }
+
+    fn placed(params: &Value, order_id: u64) -> Value {
+        let full_by_default =
+            matches!(params["type"].as_str(), Some("LIMIT" | "MARKET") | None);
+        match params["newOrderRespType"].as_str() {
+            Some("ACK") => ack(params, order_id),
+            None if !full_by_default => ack(params, order_id),
+            _ => report(params, order_id, "NEW", "0.00000000"),
+        }
+    }
+
+    fn amended(params: &Value, order_id: u64) -> Value {
+        json!({
+            "symbol": params.get("symbol").cloned().unwrap_or(json!("BTCUSDT")),
+            "orderId": order_id,
+            "orderListId": -1,
+            "origClientOrderId": params.get("origClientOrderId").cloned().unwrap_or(json!("c-1")),
+            "clientOrderId": params.get("newClientOrderId").cloned().unwrap_or(json!("srv-2")),
+            "price": "100.00",
+            "qty": params.get("newQty").cloned().unwrap_or(json!("1.000")),
+            "executedQty": "0.00000000",
+            "preventedQty": "0.00000000",
+            "quoteOrderQty": "0.00000000",
+            "cumulativeQuoteQty": "0.00000000",
+            "status": "NEW",
+            "timeInForce": "GTC",
+            "type": "LIMIT",
+            "side": "BUY",
+            "workingTime": now_ms(),
             "selfTradePreventionMode": "NONE"
         })
     }
@@ -1275,6 +1320,7 @@ mod tests {
                                 }
                             }
                             "userDataStream.unsubscribe" => reply(&id, json!({})),
+                            "order.test" => reply(&id, json!({})),
                             "order.place" => {
                                 if params["symbol"] == "SILENT" {
                                     continue;
@@ -1317,7 +1363,7 @@ mod tests {
                                     json!({
                                         "id": id,
                                         "status": 200,
-                                        "result": report(&params, 1, "NEW", "0.00000000"),
+                                        "result": placed(&params, 1),
                                         "rateLimits": [
                                             { "rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 6000, "count": 5 },
                                             { "rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 50, "count": orders_seen },
@@ -1403,7 +1449,7 @@ mod tests {
                                             "cancelResult": "SUCCESS",
                                             "newOrderResult": "SUCCESS",
                                             "cancelResponse": report(&params, 1, "CANCELED", "0.00000000"),
-                                            "newOrderResponse": report(&params, 2, "NEW", "0.00000000")
+                                            "newOrderResponse": placed(&params, 2)
                                         }),
                                     )
                                 }
@@ -1413,7 +1459,7 @@ mod tests {
                                 json!({
                                     "transactTime": now_ms(),
                                     "executionId": 7,
-                                    "amendedOrder": report(&params, 1, "NEW", "0.00000000")
+                                    "amendedOrder": amended(&params, 1)
                                 }),
                             ),
                             "order.status" => {
@@ -1935,7 +1981,8 @@ mod tests {
     #[tokio::test]
     async fn typed_requests_round_trip_through_the_venue_api() {
         use crate::framework::private::request::{
-            CancelRestriction, HalfOutcome, OrderStatus, ReplaceMode, Side, TimeInForce,
+            CancelRestriction, HalfOutcome, OrderStatus, ReplaceMode, ResponseType, Side,
+            TimeInForce,
         };
         use std::str::FromStr;
 
@@ -1966,12 +2013,40 @@ mod tests {
             .place_order(&order, Some(&filters), None)
             .await
             .unwrap();
-        assert_eq!(placed.client_order_id, "c-7");
-        assert_eq!(placed.status, OrderStatus::New);
-        assert_eq!(placed.orig_qty, d("1"));
+        assert_eq!(placed.client_order_id(), "c-7");
+        let reported = placed.report().unwrap();
+        assert_eq!(reported.status, OrderStatus::New);
+        assert_eq!(reported.orig_qty, d("1"));
+
+        let maker = NewOrder::limit_maker("BTCUSDT", Side::Buy, d("1.000"), d("100.00"))
+            .with_client_order_id("c-8");
+        let acked = session
+            .place_order(&maker, Some(&filters), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            acked,
+            OrderAnswer::Ack(ref ack) if ack.client_order_id == "c-8" && ack.order_id == 1
+        ));
+        let mut maker_full = maker.clone();
+        maker_full.response_type = Some(ResponseType::Full);
+        let full = session
+            .place_order(&maker_full, Some(&filters), None)
+            .await
+            .unwrap();
+        assert_eq!(full.report().unwrap().status, OrderStatus::New);
+        let mut limit_ack = order.clone();
+        limit_ack.response_type = Some(ResponseType::Ack);
+        let answer = session
+            .place_order(&limit_ack, Some(&filters), None)
+            .await
+            .unwrap();
+        assert!(answer.report().is_none());
+        assert_eq!(answer.client_order_id(), "c-7");
 
         let bad_tick =
-            NewOrder::limit("BTCUSDT", Side::Buy, d("1"), d("100.005"), TimeInForce::Gtc);
+            NewOrder::limit("BTCUSDT", Side::Buy, d("1"), d("100.005"), TimeInForce::Gtc)
+                .with_client_order_id("c-9");
         let refused = session
             .place_order(&bad_tick, Some(&filters), None)
             .await
@@ -1980,6 +2055,18 @@ mod tests {
             refused,
             OrderFailure::Request(RequestError::Filter(_))
         ));
+
+        let nameless =
+            NewOrder::limit("BTCUSDT", Side::Buy, d("1"), d("100.00"), TimeInForce::Gtc);
+        let refused = session
+            .place_order(&nameless, Some(&filters), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            OrderFailure::Request(RequestError::MissingClientOrderId)
+        );
+        assert_eq!(session.test_order(&nameless).await.unwrap(), json!({}));
 
         let status = session
             .order_status("BTCUSDT", &OrderRef::ClientId("c-7".into()))
@@ -2006,7 +2093,8 @@ mod tests {
                 d("1"),
                 d("101.00"),
                 TimeInForce::Gtc,
-            ),
+            )
+            .with_client_order_id("c-10"),
             cancel_new_client_order_id: None,
             rate_limit_mode: None,
         };
@@ -2015,6 +2103,38 @@ mod tests {
             .await
             .unwrap();
         assert!(outcome.both_succeeded());
+        assert!(matches!(
+            outcome.new_order,
+            HalfOutcome::Success(OrderAnswer::Report(ref r)) if r.client_order_id == "c-10"
+        ));
+
+        let maker_replace = CancelReplace {
+            new_order: NewOrder::limit_maker("BTCUSDT", Side::Buy, d("1"), d("101.00"))
+                .with_client_order_id("c-11"),
+            ..replace.clone()
+        };
+        let outcome = session
+            .cancel_replace(&maker_replace, Some(&filters), None)
+            .await
+            .unwrap();
+        assert!(outcome.both_succeeded());
+        assert!(matches!(
+            outcome.new_order,
+            HalfOutcome::Success(OrderAnswer::Ack(ref ack)) if ack.client_order_id == "c-11" && ack.order_id == 2
+        ));
+
+        let nameless_replace = CancelReplace {
+            new_order: nameless.clone(),
+            ..replace.clone()
+        };
+        let refused = session
+            .cancel_replace(&nameless_replace, Some(&filters), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            OrderFailure::Request(RequestError::MissingClientOrderId)
+        );
 
         let partial = CancelReplace {
             cancel: OrderRef::Id(409),
@@ -2039,6 +2159,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(amended.orig_qty, d("0.5"));
+        assert_eq!(amended.cummulative_quote_qty, Decimal::ZERO);
+        assert_eq!(amended.price, d("100"));
 
         let swept = session.cancel_all("BTCUSDT").await.unwrap();
         assert_eq!(swept.len(), 2);
@@ -2349,7 +2471,8 @@ mod tests {
                         "1.000".parse::<Decimal>().unwrap(),
                         "100.00".parse::<Decimal>().unwrap(),
                         TimeInForce::Gtc,
-                    ),
+                    )
+                    .with_client_order_id("c-2021"),
                     cancel_new_client_order_id: None,
                     rate_limit_mode: None,
                 },
