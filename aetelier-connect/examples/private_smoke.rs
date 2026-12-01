@@ -127,6 +127,7 @@ async fn main() {
 
     let config = SessionConfig::new(args.endpoint.clone());
     let (session, mut events) = ApiSession::connect(config, material);
+    let mut states = session.state_changes();
     let mut all_ok = true;
 
     all_ok &= step(
@@ -345,6 +346,14 @@ async fn main() {
             .map(|_| "done".to_string())
             .map_err(|e| e.to_string()),
     );
+    all_ok &= step("state watch", {
+        let watched = *states.borrow_and_update();
+        if watched == session.state() {
+            Ok(format!("{watched:?}"))
+        } else {
+            Err(format!("watch {watched:?}, session {:?}", session.state()))
+        }
+    });
     let exit = session.drain().await;
     println!("drain {exit}");
     println!(

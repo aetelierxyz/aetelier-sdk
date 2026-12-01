@@ -9,6 +9,16 @@ entry is edited only to correct a factual error, never to restate its scope.
 ### Promotions
 
 - 2026-11-29 · `ci/release-aarch64-targets` (#36) — the `release` workflow also builds `aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm` and `aarch64-apple-darwin` on `macos-15`; each target attaches on its own, and assets already on the Release are kept.
+- 2026-11-30 · `feature/private-session-hardening` (#37) — the private session waits for the venue penalty gate before a reconnect, publishes its state as a `watch` channel that marks the account state stale, and `close_all` confirms a sweep through `openOrders.status`.
+
+### Added
+
+- `ApiSession::state_changes`: a `watch::Receiver<SessionState>` that follows the session; `AccountState::apply_session_state` marks the account `Stale` on any state but `Subscribed`, so a balance is trusted again only after a snapshot taken while subscribed.
+- `ApiSession::close_all` and `CloseAll`: cancels a symbol's open orders, confirms through `openOrders.status`, repeats once when orders remain, and reports the canceled and the remaining orders; a venue answer of -2011 counts as nothing to cancel.
+
+### Changed
+
+- The private session supervisor waits for the venue's penalty gate before a reconnect, so a 418 ban keeps the socket closed until `retryAfter`; every 429 or 418 response arms the gate and every `rateLimits` array feeds the budget, even when the request that caused it had already timed out.
 
 ## v0.1.3 — 2026-11-29
 

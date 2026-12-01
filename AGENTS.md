@@ -55,7 +55,9 @@ re-exports it) is a signed client library for a venue's private WebSocket API:
 Spot. It signs with Ed25519 (`session.logon`) or HMAC-SHA-256, correlates
 requests by id, restores logon and account-event subscription after a
 reconnect, types orders, cancels, cancel-replace, amend, queries, execution
-reports and account state, and checks a symbol's filters before a send.
+reports and account state, and checks a symbol's filters before a send. Its state
+is a `watch` channel (`state_changes`), a 418 ban holds the reconnect until
+`retryAfter`, and `close_all` confirms a sweep through `openOrders.status`.
 
 Key material enters only through environment variables named in the
 configuration (`KeyEnv`), is zeroized and never printed. The library holds no
