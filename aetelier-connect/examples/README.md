@@ -101,4 +101,6 @@ Needs the `private` feature and two environment variables: the API key, and the 
 BINANCE_TESTNET_API_KEY=<key> BINANCE_TESTNET_ED25519_KEY=<pem or path> cargo run -p aetelier-connect --example private_smoke --features private -- --symbol BTCUSDT
 ```
 
-Flags: `--endpoint` (default `wss://ws-api.testnet.binance.vision/ws-api/v3`), `--symbol`, `--api-key-env`, `--ed25519-key-env`. Runtime: a few seconds.
+Flags: `--endpoint` (default `wss://ws-api.testnet.binance.vision/ws-api/v3`), `--symbol`, `--api-key-env`, `--ed25519-key-env`, `--probe-cancel-replace`. Runtime: a few seconds.
+
+`--probe-cancel-replace` adds two `order.cancelReplace` requests against the resting order before the cancel step: one naming an unknown cancel id, one replacing the order with a filter-valid quantity near the symbol's caps, beyond the account's balance. Each prints both halves as the venue answered them, with status and code, or the plain rejection when the venue refused before any cancel; when the second one cancels the order, the `order.cancel` step is skipped and the `CANCELED` report is awaited as usual, and a replacement that rested is canceled too.

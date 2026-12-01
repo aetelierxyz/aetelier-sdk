@@ -57,7 +57,9 @@ requests by id, restores logon and account-event subscription after a
 reconnect, types orders, cancels, cancel-replace, amend, queries, execution
 reports and account state, and checks a symbol's filters before a send. Its state
 is a `watch` channel (`state_changes`), a 418 ban holds the reconnect until
-`retryAfter`, and `close_all` confirms a sweep through `openOrders.status`.
+`retryAfter`, a lost account-event subscription is restored, a planned cut is
+drained first while new requests wait for the next connection, and `close_all`
+confirms a sweep through `openOrders.status`.
 
 Key material enters only through environment variables named in the
 configuration (`KeyEnv`), is zeroized and never printed. The library holds no

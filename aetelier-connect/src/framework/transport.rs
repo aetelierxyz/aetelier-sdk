@@ -40,7 +40,7 @@ const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// a multiple rather than a minted number.
 const ROTATION_HEADROOM_MULTIPLE: u32 = 2;
 
-fn rotation_headroom() -> Duration {
+pub(crate) fn rotation_headroom() -> Duration {
     (CONNECT_TIMEOUT + CLOSE_GRACE) * ROTATION_HEADROOM_MULTIPLE
 }
 

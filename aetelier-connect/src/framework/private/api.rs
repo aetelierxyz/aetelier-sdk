@@ -2,6 +2,7 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use crate::clients::wss::WssDecoder;
@@ -15,6 +16,21 @@ pub const WS_API_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct ApiHooks {
     pub endpoint: String,
+    notices: watch::Sender<Option<u64>>,
+}
+
+impl ApiHooks {
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        let (notices, _) = watch::channel(None);
+        Self {
+            endpoint: endpoint.into(),
+            notices,
+        }
+    }
+
+    pub fn shutdown_notices(&self) -> watch::Receiver<Option<u64>> {
+        self.notices.subscribe()
+    }
 }
 
 impl ProtocolHooks for ApiHooks {
@@ -35,7 +51,11 @@ impl ProtocolHooks for ApiHooks {
     }
 
     fn on_inbound_control(&self, text: &str) -> ControlAction {
-        shutdown_notice(text)
+        let action = shutdown_notice(text);
+        if let ControlAction::ShutdownAt { epoch_ms } = action {
+            self.notices.send_replace(Some(epoch_ms));
+        }
+        action
     }
 
     fn connection_lifetime(&self) -> Option<Duration> {
@@ -234,9 +254,17 @@ mod tests {
 
     #[test]
     fn the_api_hooks_subscribe_to_nothing_and_rotate_daily() {
-        let hooks = ApiHooks {
-            endpoint: "wss://ws-api.binance.com:443/ws-api/v3".into(),
-        };
+        let hooks = ApiHooks::new("wss://ws-api.binance.com:443/ws-api/v3");
+        let mut notices = hooks.shutdown_notices();
+        assert_eq!(*notices.borrow_and_update(), None);
+        let notice = r#"{"event":{"e":"serverShutdown","E":1,"T":1700000000000}}"#;
+        assert!(matches!(
+            hooks.on_inbound_control(notice),
+            ControlAction::ShutdownAt {
+                epoch_ms: 1700000000000
+            }
+        ));
+        assert_eq!(*notices.borrow_and_update(), Some(1700000000000));
         assert!(
             hooks
                 .subscribe_frames(&[], &DeclaredSet::default())

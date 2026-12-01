@@ -13,11 +13,17 @@ entry is edited only to correct a factual error, never to restate its scope.
 
 ### Added
 
+- The private session restores a lost account-event subscription: `eventStreamTerminated` or a -2036 answer moves the session to `LoggedOn` and, unless draining, subscribes again with the recorded filter; the terminating event still reaches the caller.
+- The private session drains before a planned cut: a `serverShutdown` notice (`ApiHooks::shutdown_notices`) or the 24 h lifetime moves the session to `Draining` one request timeout before the transport's rotation, new requests wait for the next connection instead of failing, the socket is cut as soon as no request is in flight, and the reconnect is immediate. Signing now happens at send time, after the gate and budget waits, so a held request carries a fresh `timestamp` and the right credentials for the connection it lands on.
+- `private_smoke --probe-cancel-replace`: two measured cancel-replace outcomes on the Testnet order, an unknown cancel id and a filter-valid new order beyond the account's balance, reported as both halves with status and code; a new order that fails a filter is rejected before any cancel, as a plain error without halves (measured 2026-12-01).
+- `SymbolFilters` reads `PERCENT_PRICE_BY_SIDE` (and the legacy `PERCENT_PRICE`) into `PercentPriceBySide`; `check` keeps a limit price inside the side's band around the caller's reference price (`FilterViolation::PercentPrice`), and `private_smoke` prices its order inside that band (measured 2026-12-01: the Testnet rejects a bid at half the last price with -1013 `PERCENT_PRICE_BY_SIDE`).
 - `ApiSession::state_changes`: a `watch::Receiver<SessionState>` that follows the session; `AccountState::apply_session_state` marks the account `Stale` on any state but `Subscribed`, so a balance is trusted again only after a snapshot taken while subscribed.
 - `ApiSession::close_all` and `CloseAll`: cancels a symbol's open orders, confirms through `openOrders.status`, repeats once when orders remain, and reports the canceled and the remaining orders; a venue answer of -2011 counts as nothing to cancel.
 
 ### Changed
 
+- `ApiHooks` is built with `ApiHooks::new(endpoint)`; its struct literal gained a private field.
+- `logout` and `unsubscribe_events` clear the desired logon and subscription before the request leaves, so a terminating event that arrives first is not answered with a new subscription.
 - The private session supervisor waits for the venue's penalty gate before a reconnect, so a 418 ban keeps the socket closed until `retryAfter`; every 429 or 418 response arms the gate and every `rateLimits` array feeds the budget, even when the request that caused it had already timed out.
 
 ## v0.1.3 — 2026-11-29
