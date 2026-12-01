@@ -514,8 +514,8 @@ async fn main() {
                 .and_then(|measured| {
                     if !measured.comparable {
                         Err(format!(
-                            "not comparable: state {:?} after {settled} events",
-                            account.kind
+                            "not comparable: state {:?}, snapshot updateTime {:?}, derived update time {}, {settled} events settled",
+                            account.kind, measured.snapshot_time, measured.derived_time
                         ))
                     } else if measured.incident {
                         let drifts: Vec<String> = measured

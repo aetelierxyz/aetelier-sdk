@@ -438,6 +438,8 @@ pub struct BalanceDrift {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Consistency {
     pub comparable: bool,
+    pub snapshot_time: Option<u64>,
+    pub derived_time: u64,
     pub compared: usize,
     pub skipped: Vec<String>,
     pub drifts: Vec<BalanceDrift>,
@@ -445,9 +447,11 @@ pub struct Consistency {
 }
 
 impl Consistency {
-    fn not_comparable() -> Self {
+    fn not_comparable(snapshot_time: Option<u64>, derived_time: u64) -> Self {
         Self {
             comparable: false,
+            snapshot_time,
+            derived_time,
             compared: 0,
             skipped: Vec::new(),
             drifts: Vec::new(),
@@ -466,6 +470,7 @@ pub struct AccountState {
     pub balances: BTreeMap<String, AssetBalance>,
     pub snapshot_time: Option<u64>,
     pub last_event_time: u64,
+    pub last_update_time: u64,
     pub dirty_assets: BTreeSet<String>,
     pub maker_commission: Option<Decimal>,
     pub taker_commission: Option<Decimal>,
@@ -479,6 +484,7 @@ impl Default for AccountState {
             balances: BTreeMap::new(),
             snapshot_time: None,
             last_event_time: 0,
+            last_update_time: 0,
             dirty_assets: BTreeSet::new(),
             maker_commission: None,
             taker_commission: None,
@@ -512,6 +518,7 @@ impl AccountState {
             })
             .collect();
         self.snapshot_time = snapshot.update_time;
+        self.last_update_time = snapshot.update_time.unwrap_or(0);
         self.maker_commission = snapshot.maker_commission.or(self.maker_commission);
         self.taker_commission = snapshot.taker_commission.or(self.taker_commission);
         self.dirty_assets.clear();
@@ -538,6 +545,7 @@ impl AccountState {
                     self.dirty_assets.remove(&balance.asset);
                 }
                 self.last_event_time = self.last_event_time.max(position.event_time);
+                self.last_update_time = self.last_update_time.max(position.update_time);
             }
             AccountEvent::BalanceDelta(delta) | AccountEvent::ExternalLock(delta) => {
                 if self.kind == AccountStateKind::Live {
@@ -597,9 +605,9 @@ impl AccountState {
         let comparable = self.kind == AccountStateKind::Live
             && fresh
                 .update_time
-                .is_none_or(|taken| taken >= self.last_event_time);
+                .is_none_or(|taken| taken >= self.last_update_time);
         if !comparable {
-            return Consistency::not_comparable();
+            return Consistency::not_comparable(fresh.update_time, self.last_update_time);
         }
         let assets: BTreeSet<String> = self
             .balances
@@ -647,6 +655,8 @@ impl AccountState {
         }
         Consistency {
             comparable: true,
+            snapshot_time: fresh.update_time,
+            derived_time: self.last_update_time,
             compared,
             skipped,
             drifts,
@@ -1029,11 +1039,16 @@ mod tests {
         assert_eq!(account.incidents, 0);
         assert_eq!(account.kind, AccountStateKind::Live);
 
-        let mut fresh = snapshot(2000);
+        let mut fresh = snapshot(1500);
         fresh.balances[0].free = d("0.5");
         fresh.balances[0].locked = d("0.5");
         let clean = account.check_consistency(&fresh, |_| Decimal::ZERO);
-        assert!(clean.is_consistent(), "{clean:?}");
+        assert!(
+            clean.is_consistent(),
+            "the push time E 1501 runs ahead of the update time u 1500: {clean:?}"
+        );
+        assert_eq!(clean.snapshot_time, Some(1500));
+        assert_eq!(clean.derived_time, 1500);
         assert_eq!(clean.compared, 2);
         assert!(clean.skipped.is_empty());
         assert!(!clean.incident);
