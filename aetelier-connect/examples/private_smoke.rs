@@ -2,8 +2,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use aetelier_connect::framework::private::request::{
-    CancelOrder, NewOrder, OrderRef, OrderStatus, Side, SymbolFilters, TimeInForce, dec,
-    decimal_text,
+    CancelOrder, CancelReplace, CancelReplaceOutcome, HalfOutcome, NewOrder, OrderRef,
+    OrderStatus, ReplaceMode, Side, SymbolFilters, TimeInForce, dec, decimal_text,
 };
 use aetelier_connect::framework::private::session::{
     ApiSession, Security, SessionConfig,
@@ -25,6 +25,7 @@ struct Args {
     symbol: String,
     api_key_env: String,
     ed25519_env: String,
+    probe_cancel_replace: bool,
 }
 
 fn parse_args() -> Args {
@@ -34,8 +35,13 @@ fn parse_args() -> Args {
         symbol: DEFAULT_SYMBOL.to_string(),
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
         ed25519_env: DEFAULT_ED25519_ENV.to_string(),
+        probe_cancel_replace: false,
     };
     while let Some(flag) = args.next() {
+        if flag == "--probe-cancel-replace" {
+            parsed.probe_cancel_replace = true;
+            continue;
+        }
         let value = args.next().unwrap_or_default();
         match flag.as_str() {
             "--endpoint" => parsed.endpoint = value,
@@ -76,6 +82,26 @@ fn ceil_to(value: Decimal, step: Decimal) -> Decimal {
         return value;
     }
     (value / step).ceil() * step
+}
+
+fn half_text(half: &HalfOutcome) -> String {
+    match half {
+        HalfOutcome::Success(report) => format!("SUCCESS {:?}", report.status),
+        HalfOutcome::Failure(error) => format!(
+            "FAILURE http {} code {}",
+            error.status,
+            error.code.map_or("none".to_string(), |c| c.to_string())
+        ),
+        HalfOutcome::NotAttempted => "NOT_ATTEMPTED".to_string(),
+    }
+}
+
+fn halves_text(outcome: &CancelReplaceOutcome) -> String {
+    format!(
+        "cancel {}, new {}",
+        half_text(&outcome.cancel),
+        half_text(&outcome.new_order)
+    )
 }
 
 async fn wait_for_report(
@@ -183,10 +209,14 @@ async fn main() {
             step(
                 "exchangeInfo",
                 Ok(format!(
-                    "price {:?} lot {:?} notional {:?}",
+                    "price {:?} lot {:?} notional {:?} bid band {:?}",
                     filters.price.as_ref().map(|p| decimal_text(p.step)),
                     filters.lot.as_ref().map(|l| decimal_text(l.step)),
-                    filters.notional.as_ref().map(|n| decimal_text(n.min))
+                    filters.notional.as_ref().map(|n| decimal_text(n.min)),
+                    filters
+                        .percent_price
+                        .as_ref()
+                        .map(|p| (decimal_text(p.bid_down), decimal_text(p.bid_up)))
                 )),
             );
             filters
@@ -234,7 +264,14 @@ async fn main() {
         .as_ref()
         .map(|n| n.min)
         .unwrap_or(Decimal::ZERO);
-    let price = floor_to(last * Decimal::from_str("0.5").unwrap(), tick);
+    let half = Decimal::from_str("0.5").unwrap();
+    let band_floor = filters
+        .percent_price
+        .as_ref()
+        .map(|p| p.bid_down * Decimal::from_str("1.05").unwrap())
+        .unwrap_or(Decimal::ZERO);
+    let factor = half.max(band_floor).min(Decimal::from_str("0.95").unwrap());
+    let price = floor_to(last * factor, tick);
     let needed = if price.is_zero() {
         min_qty
     } else {
@@ -305,17 +342,97 @@ async fn main() {
                 .await
                 .map(|status| format!("{status:?}")),
         );
-        all_ok &= step(
-            "order.cancel",
-            session
-                .cancel_order(&CancelOrder::new(
+        let mut canceled_by_probe = false;
+        if args.probe_cancel_replace {
+            let unknown = CancelReplace {
+                cancel: OrderRef::ClientId(format!("{client_order_id}x")),
+                mode: ReplaceMode::StopOnFailure,
+                new_order: order
+                    .clone()
+                    .with_client_order_id(format!("{client_order_id}r1")),
+                cancel_new_client_order_id: None,
+                rate_limit_mode: None,
+            };
+            all_ok &= step(
+                "order.cancelReplace unknown cancel id",
+                session
+                    .cancel_replace(&unknown, Some(&filters), Some(last))
+                    .await
+                    .map(|outcome| halves_text(&outcome))
+                    .map_err(|e| e.to_string()),
+            );
+            let lot_cap = filters.lot.as_ref().map(|l| l.max);
+            let notional_cap = filters
+                .notional
+                .as_ref()
+                .and_then(|n| n.max)
+                .filter(|_| !price.is_zero())
+                .map(|max| max / price);
+            let cap = match (lot_cap, notional_cap) {
+                (Some(a), Some(b)) => a.min(b),
+                (a, b) => a.or(b).unwrap_or(Decimal::from(100)),
+            };
+            let oversized = floor_to(cap * Decimal::from_str("0.9").unwrap(), lot_step);
+            let replacement_id = format!("{client_order_id}r2");
+            let partial = CancelReplace {
+                cancel: OrderRef::ClientId(client_order_id.clone()),
+                mode: ReplaceMode::StopOnFailure,
+                new_order: NewOrder::limit(
                     args.symbol.clone(),
-                    OrderRef::ClientId(client_order_id.clone()),
-                ))
+                    Side::Buy,
+                    oversized,
+                    price,
+                    TimeInForce::Gtc,
+                )
+                .with_client_order_id(replacement_id.clone()),
+                cancel_new_client_order_id: None,
+                rate_limit_mode: None,
+            };
+            match session
+                .cancel_replace(&partial, Some(&filters), Some(last))
                 .await
-                .map(|report| format!("status {:?}", report.status))
-                .map_err(|e| e.to_string()),
-        );
+            {
+                Ok(outcome) => {
+                    canceled_by_probe = matches!(outcome.cancel, HalfOutcome::Success(_));
+                    step(
+                        "order.cancelReplace oversized new order",
+                        Ok(halves_text(&outcome)),
+                    );
+                    if matches!(outcome.new_order, HalfOutcome::Success(_)) {
+                        all_ok &= step(
+                            "order.cancel replacement",
+                            session
+                                .cancel_order(&CancelOrder::new(
+                                    args.symbol.clone(),
+                                    OrderRef::ClientId(replacement_id),
+                                ))
+                                .await
+                                .map(|report| format!("status {:?}", report.status))
+                                .map_err(|e| e.to_string()),
+                        );
+                    }
+                }
+                Err(e) => {
+                    step(
+                        "order.cancelReplace oversized new order",
+                        Ok(format!("rejected before the cancel: {e}")),
+                    );
+                }
+            }
+        }
+        if !canceled_by_probe {
+            all_ok &= step(
+                "order.cancel",
+                session
+                    .cancel_order(&CancelOrder::new(
+                        args.symbol.clone(),
+                        OrderRef::ClientId(client_order_id.clone()),
+                    ))
+                    .await
+                    .map(|report| format!("status {:?}", report.status))
+                    .map_err(|e| e.to_string()),
+            );
+        }
         all_ok &= step(
             "executionReport CANCELED",
             wait_for_report(&mut events, &client_order_id, ExecutionType::Canceled)

@@ -369,12 +369,48 @@ pub struct NotionalRule {
     pub apply_max_to_market: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PercentPriceBySide {
+    pub bid_up: Decimal,
+    pub bid_down: Decimal,
+    pub ask_up: Decimal,
+    pub ask_down: Decimal,
+    pub avg_price_mins: u32,
+}
+
+impl PercentPriceBySide {
+    fn check(
+        &self,
+        side: Side,
+        price: Decimal,
+        reference: Decimal,
+    ) -> Result<(), String> {
+        let (down, up) = match side {
+            Side::Buy => (self.bid_down, self.bid_up),
+            Side::Sell => (self.ask_down, self.ask_up),
+        };
+        let floor = reference * down;
+        let ceiling = reference * up;
+        if price < floor || price > ceiling {
+            return Err(format!(
+                "{} outside {} to {} around the reference {}",
+                decimal_text(price),
+                decimal_text(floor),
+                decimal_text(ceiling),
+                decimal_text(reference)
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SymbolFilters {
     pub price: Option<RangeStep>,
     pub lot: Option<RangeStep>,
     pub market_lot: Option<RangeStep>,
     pub notional: Option<NotionalRule>,
+    pub percent_price: Option<PercentPriceBySide>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +419,7 @@ pub enum FilterViolation {
     LotSize(String),
     MarketLotSize(String),
     Notional(String),
+    PercentPrice(String),
 }
 
 impl fmt::Display for FilterViolation {
@@ -392,6 +429,7 @@ impl fmt::Display for FilterViolation {
             Self::LotSize(why) => write!(f, "LOT_SIZE: {why}"),
             Self::MarketLotSize(why) => write!(f, "MARKET_LOT_SIZE: {why}"),
             Self::Notional(why) => write!(f, "NOTIONAL: {why}"),
+            Self::PercentPrice(why) => write!(f, "PERCENT_PRICE_BY_SIDE: {why}"),
         }
     }
 }
@@ -433,6 +471,20 @@ impl SymbolFilters {
                             apply_max_to_market: false,
                         });
                 }
+                Some("PERCENT_PRICE_BY_SIDE") => {
+                    filters.percent_price = percent_price(
+                        filter,
+                        ("bidMultiplierUp", "bidMultiplierDown"),
+                        ("askMultiplierUp", "askMultiplierDown"),
+                    );
+                }
+                Some("PERCENT_PRICE") if filters.percent_price.is_none() => {
+                    filters.percent_price = percent_price(
+                        filter,
+                        ("multiplierUp", "multiplierDown"),
+                        ("multiplierUp", "multiplierDown"),
+                    );
+                }
                 _ => {}
             }
         }
@@ -446,6 +498,12 @@ impl SymbolFilters {
     ) -> Result<(), FilterViolation> {
         if let (Some(rule), Some(price)) = (&self.price, order.kind.price()) {
             rule.check(price).map_err(FilterViolation::PriceFilter)?;
+        }
+        if let (Some(rule), Some(price), Some(reference)) =
+            (&self.percent_price, order.kind.price(), reference_price)
+        {
+            rule.check(order.side, price, reference)
+                .map_err(FilterViolation::PercentPrice)?;
         }
         if let Some(quantity) = order.quantity {
             if let Some(rule) = &self.lot {
@@ -502,6 +560,24 @@ fn range_step(filter: &Value, min: &str, max: &str, step: &str) -> Option<RangeS
 
 fn flag(filter: &Value, key: &str) -> bool {
     filter.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn percent_price(
+    filter: &Value,
+    bid: (&str, &str),
+    ask: (&str, &str),
+) -> Option<PercentPriceBySide> {
+    Some(PercentPriceBySide {
+        bid_up: dec(filter.get(bid.0))?,
+        bid_down: dec(filter.get(bid.1))?,
+        ask_up: dec(filter.get(ask.0))?,
+        ask_down: dec(filter.get(ask.1))?,
+        avg_price_mins: filter
+            .get("avgPriceMins")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+    })
 }
 
 pub fn dec(value: Option<&Value>) -> Option<Decimal> {
@@ -1030,7 +1106,8 @@ mod tests {
                 {"filterType": "PRICE_FILTER", "minPrice": "0.01000000", "maxPrice": "1000000.00000000", "tickSize": "0.01000000"},
                 {"filterType": "LOT_SIZE", "minQty": "0.00001000", "maxQty": "9000.00000000", "stepSize": "0.00001000"},
                 {"filterType": "MARKET_LOT_SIZE", "minQty": "0.00000000", "maxQty": "100.00000000", "stepSize": "0.00000000"},
-                {"filterType": "NOTIONAL", "minNotional": "5.00000000", "applyMinToMarket": true, "maxNotional": "9000000.00000000", "applyMaxToMarket": false, "avgPriceMins": 5}
+                {"filterType": "NOTIONAL", "minNotional": "5.00000000", "applyMinToMarket": true, "maxNotional": "9000000.00000000", "applyMaxToMarket": false, "avgPriceMins": 5},
+                {"filterType": "PERCENT_PRICE_BY_SIDE", "bidMultiplierUp": "5", "bidMultiplierDown": "0.2", "askMultiplierUp": "5", "askMultiplierDown": "0.2", "avgPriceMins": 5}
             ]
         }))
     }
@@ -1045,6 +1122,52 @@ mod tests {
         assert_eq!(notional.min, d("5"));
         assert!(notional.apply_min_to_market);
         assert!(!notional.apply_max_to_market);
+        let band = f.percent_price.as_ref().unwrap();
+        assert_eq!(band.bid_down, d("0.2"));
+        assert_eq!(band.ask_up, d("5"));
+        assert_eq!(band.avg_price_mins, 5);
+
+        let legacy = SymbolFilters::from_exchange_info(&json!({
+            "filters": [{"filterType": "PERCENT_PRICE", "multiplierUp": "1.3", "multiplierDown": "0.7", "avgPriceMins": 5}]
+        }));
+        let band = legacy.percent_price.unwrap();
+        assert_eq!((band.bid_up, band.ask_down), (d("1.3"), d("0.7")));
+    }
+
+    #[test]
+    fn filters_keep_a_limit_price_inside_the_percent_band() {
+        let f = filters();
+        let bid = NewOrder::limit(
+            "BTCUSDT",
+            Side::Buy,
+            d("0.001"),
+            d("30000"),
+            TimeInForce::Gtc,
+        );
+        f.check(&bid, Some(d("60000"))).unwrap();
+        f.check(&bid, None).unwrap();
+        let far = NewOrder::limit(
+            "BTCUSDT",
+            Side::Buy,
+            d("0.001"),
+            d("10000"),
+            TimeInForce::Gtc,
+        );
+        assert!(matches!(
+            f.check(&far, Some(d("60000"))),
+            Err(FilterViolation::PercentPrice(_))
+        ));
+        let ask = NewOrder::limit(
+            "BTCUSDT",
+            Side::Sell,
+            d("0.001"),
+            d("300001"),
+            TimeInForce::Gtc,
+        );
+        assert!(matches!(
+            f.check(&ask, Some(d("60000"))),
+            Err(FilterViolation::PercentPrice(_))
+        ));
     }
 
     #[test]

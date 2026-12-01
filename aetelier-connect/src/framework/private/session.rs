@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::time::Instant;
 
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -10,7 +12,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-use super::api::{ApiDecoder, ApiError, ApiEvent, ApiFrame, ApiHooks, ApiResponse};
+use super::api::{
+    ApiDecoder, ApiError, ApiEvent, ApiFrame, ApiHooks, ApiResponse, WS_API_LIFETIME,
+};
 use super::budget::{Admission, RequestBudget, WindowUsage, method_cost};
 use super::request::{
     AccountSnapshot, AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome,
@@ -21,14 +25,17 @@ use crate::clients::disconnect::{DisconnectReason, WssExitReason};
 use crate::clients::reconnect::{ReconnectAction, ReconnectPolicy};
 use crate::framework::budget::SourceMetrics;
 use crate::framework::protocol::DeclaredSet;
-use crate::framework::transport::WssTransport;
+use crate::framework::transport::{WssTransport, rotation_deadline};
 use crate::framework::venue_http::{RetryClass, penalty_gate};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_VENUE: &str = "binance";
 pub const CLOSE_ALL_ATTEMPTS: u8 = 2;
+pub const SUBSCRIPTION_NOT_ACTIVE: i64 = -2036;
+pub const STREAM_TERMINATED: &str = "eventStreamTerminated";
 const OUTBOUND_DEPTH: usize = 64;
 const FRAME_DEPTH: usize = 256;
+const DRAIN_TICK: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -159,6 +166,8 @@ struct Inner {
     outbound: Mutex<mpsc::Sender<Message>>,
     pending: Pending,
     state: watch::Sender<SessionState>,
+    stopping: watch::Receiver<bool>,
+    rotating: AtomicBool,
     desired: Mutex<Desired>,
     budget: Mutex<RequestBudget>,
     clock_offset_ms: AtomicI64,
@@ -193,30 +202,49 @@ impl Inner {
         lock(&self.pending).clear();
     }
 
+    async fn await_sendable(&self) -> Result<SessionState, ApiFailure> {
+        let mut states = self.state.subscribe();
+        let deadline = Instant::now() + self.config.request_timeout;
+        loop {
+            let state = *states.borrow_and_update();
+            match state {
+                SessionState::Draining if *self.stopping.borrow() => {
+                    return Err(ApiFailure::Draining);
+                }
+                SessionState::Disconnected if !self.rotating.load(Ordering::Relaxed) => {
+                    return Err(ApiFailure::Disconnected);
+                }
+                SessionState::Draining | SessionState::Disconnected => {
+                    match tokio::time::timeout_at(deadline, states.changed()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => return Err(ApiFailure::Disconnected),
+                    }
+                }
+                sendable => return Ok(sendable),
+            }
+        }
+    }
+
+    fn sign(&self, params: &mut Map<String, Value>, state: SessionState) {
+        params.insert("timestamp".into(), json!(self.venue_time_ms()));
+        if let Some(window) = self.config.recv_window_ms {
+            params.insert("recvWindow".into(), json!(window));
+        }
+        if !matches!(state, SessionState::LoggedOn | SessionState::Subscribed) {
+            params.insert("apiKey".into(), json!(self.material.api_key.expose()));
+            let payload = canonical_ws_payload(params);
+            let signature = self.material.signer.sign(payload.as_bytes());
+            params.insert("signature".into(), json!(signature));
+        }
+    }
+
     async fn request(
         &self,
         method: &str,
         mut params: Map<String, Value>,
         security: Security,
     ) -> Result<ApiResponse, ApiFailure> {
-        let state = self.state();
-        match state {
-            SessionState::Draining => return Err(ApiFailure::Draining),
-            SessionState::Disconnected => return Err(ApiFailure::Disconnected),
-            _ => {}
-        }
-        if security == Security::Signed {
-            params.insert("timestamp".into(), json!(self.venue_time_ms()));
-            if let Some(window) = self.config.recv_window_ms {
-                params.insert("recvWindow".into(), json!(window));
-            }
-            if !matches!(state, SessionState::LoggedOn | SessionState::Subscribed) {
-                params.insert("apiKey".into(), json!(self.material.api_key.expose()));
-                let payload = canonical_ws_payload(&params);
-                let signature = self.material.signer.sign(payload.as_bytes());
-                params.insert("signature".into(), json!(signature));
-            }
-        }
+        self.await_sendable().await?;
         let cost = method_cost(method, &params);
         penalty_gate(&self.config.venue).wait().await;
         loop {
@@ -226,8 +254,9 @@ impl Inner {
                 Admission::Wait(delay) => tokio::time::sleep(delay).await,
             }
         }
-        if self.state() == SessionState::Disconnected {
-            return Err(ApiFailure::Disconnected);
+        let state = self.await_sendable().await?;
+        if security == Security::Signed {
+            self.sign(&mut params, state);
         }
         let id = format!(
             "{}-{}",
@@ -343,6 +372,56 @@ impl Inner {
             let _ = self.do_subscribe(filter).await;
         }
     }
+
+    fn subscription_lost(&self) -> bool {
+        if self.state() != SessionState::Subscribed {
+            return false;
+        }
+        self.set_state(SessionState::LoggedOn);
+        true
+    }
+
+    async fn resubscribe(&self) {
+        let filter = lock(&self.desired).subscription.clone();
+        if let Some(filter) = filter
+            && !*self.stopping.borrow()
+        {
+            let _ = self.do_subscribe(filter).await;
+        }
+    }
+}
+
+fn lost_subscription_response(resp: &ApiResponse) -> bool {
+    resp.error
+        .as_ref()
+        .and_then(|e| e.code)
+        .is_some_and(|code| code == SUBSCRIPTION_NOT_ACTIVE)
+}
+
+fn stream_terminated(event: &ApiEvent) -> bool {
+    event
+        .event
+        .get("e")
+        .and_then(|e| e.as_str())
+        .is_some_and(|e| e == STREAM_TERMINATED)
+}
+
+fn drain_deadline(cut_at: Option<Instant>, request_timeout: Duration) -> Option<Instant> {
+    cut_at.map(|cut| cut.checked_sub(request_timeout).unwrap_or(cut))
+}
+
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+async fn at(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 pub struct ApiSession {
@@ -395,10 +474,11 @@ async fn supervise(
             }
         };
         let (frame_tx, mut frame_rx) = mpsc::channel::<(ApiFrame, u64)>(FRAME_DEPTH);
+        let hooks = Arc::new(ApiHooks::new(inner.config.endpoint.clone()));
+        let mut notices = hooks.shutdown_notices();
+        let (stop_tx, stop_rx) = watch::channel(false);
         let transport = WssTransport::<ApiHooks, ApiDecoder>::new(
-            Arc::new(ApiHooks {
-                endpoint: inner.config.endpoint.clone(),
-            }),
+            hooks,
             Vec::new(),
             DeclaredSet::default(),
         )
@@ -407,36 +487,106 @@ async fn supervise(
             frame_tx,
             Arc::new(AtomicU64::new(0)),
             SourceMetrics::default(),
-            Some(shutdown.clone()),
+            Some(stop_rx),
         ));
         inner.generation.fetch_add(1, Ordering::Relaxed);
+        inner.rotating.store(false, Ordering::Relaxed);
         inner.set_state(SessionState::Connected);
         let restoring = Arc::clone(&inner);
         let restore = tokio::spawn(async move { restoring.restore_desired().await });
+        let mut resubscribe: Option<JoinHandle<()>> = None;
 
+        let request_timeout = inner.config.request_timeout;
+        let mut drain_at = drain_deadline(
+            rotation_deadline(Instant::now(), Some(WS_API_LIFETIME)),
+            request_timeout,
+        );
+        let mut draining = false;
+        let mut shutdown_open = true;
+        let mut notices_open = true;
+        let mut tick = tokio::time::interval(DRAIN_TICK);
         let mut connected_seen = false;
-        while let Some((frame, _receipt_us)) = frame_rx.recv().await {
-            if !connected_seen {
-                connected_seen = true;
-                policy.on_connected();
-            }
-            match frame {
-                ApiFrame::Response(resp) => {
-                    policy.on_message_received();
-                    inner.account_for(&resp);
-                    let waiter = lock(&inner.pending).remove(&resp.id);
-                    if let Some(waiter) = waiter {
-                        let _ = waiter.send(resp);
+        loop {
+            tokio::select! {
+                received = frame_rx.recv() => {
+                    let Some((frame, _receipt_us)) = received else {
+                        break;
+                    };
+                    if !connected_seen {
+                        connected_seen = true;
+                        policy.on_connected();
+                    }
+                    match frame {
+                        ApiFrame::Response(resp) => {
+                            policy.on_message_received();
+                            inner.account_for(&resp);
+                            if lost_subscription_response(&resp) && inner.subscription_lost() {
+                                if let Some(task) = resubscribe.take() {
+                                    task.abort();
+                                }
+                                let again = Arc::clone(&inner);
+                                resubscribe =
+                                    Some(tokio::spawn(async move { again.resubscribe().await }));
+                            }
+                            let waiter = lock(&inner.pending).remove(&resp.id);
+                            if let Some(waiter) = waiter {
+                                let _ = waiter.send(resp);
+                            }
+                        }
+                        ApiFrame::Event(event) => {
+                            if stream_terminated(&event) && inner.subscription_lost() {
+                                if let Some(task) = resubscribe.take() {
+                                    task.abort();
+                                }
+                                let again = Arc::clone(&inner);
+                                resubscribe =
+                                    Some(tokio::spawn(async move { again.resubscribe().await }));
+                            }
+                            if events.send(event).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-                ApiFrame::Event(event) => {
-                    if events.send(event).await.is_err() {
-                        break;
+                changed = shutdown.changed(), if shutdown_open => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        shutdown_open = false;
+                        let _ = stop_tx.send(true);
+                    }
+                }
+                changed = notices.changed(), if !draining && notices_open => {
+                    match changed {
+                        Ok(()) => {
+                            if let Some(epoch_ms) = *notices.borrow_and_update() {
+                                let remaining =
+                                    Duration::from_millis(epoch_ms.saturating_sub(now_ms()));
+                                let notice_cut =
+                                    rotation_deadline(Instant::now(), Some(remaining));
+                                drain_at = earliest(
+                                    drain_at,
+                                    drain_deadline(notice_cut, request_timeout),
+                                );
+                            }
+                        }
+                        Err(_) => notices_open = false,
+                    }
+                }
+                _ = at(drain_at), if !draining => {
+                    draining = true;
+                    inner.rotating.store(true, Ordering::Relaxed);
+                    inner.set_state(SessionState::Draining);
+                }
+                _ = tick.tick(), if draining => {
+                    if lock(&inner.pending).is_empty() {
+                        let _ = stop_tx.send(true);
                     }
                 }
             }
         }
         restore.abort();
+        if let Some(task) = resubscribe.take() {
+            task.abort();
+        }
         let exit = match handle.await {
             Ok(exit) => exit,
             Err(_) => WssExitReason::ConnectionFailed("transport task failed".into()),
@@ -447,6 +597,9 @@ async fn supervise(
             return exit;
         }
         inner.reconnects.fetch_add(1, Ordering::Relaxed);
+        if draining {
+            continue;
+        }
         let reason = DisconnectReason::from(exit);
         let stop = match policy.next_action(&reason) {
             ReconnectAction::RetryImmediately => false,
@@ -482,6 +635,8 @@ impl ApiSession {
             outbound: Mutex::new(out_tx),
             pending: Mutex::default(),
             state: state_tx,
+            stopping: shutdown_rx.clone(),
+            rotating: AtomicBool::new(false),
             desired: Mutex::default(),
             budget: Mutex::default(),
             clock_offset_ms: AtomicI64::new(0),
@@ -589,14 +744,14 @@ impl ApiSession {
     }
 
     pub async fn logout(&self) -> Result<Value, ApiFailure> {
-        let result = self
-            .call("session.logout", Map::new(), Security::Public)
-            .await?;
         {
             let mut desired = lock(&self.inner.desired);
             desired.logged_on = false;
             desired.subscription = None;
         }
+        let result = self
+            .call("session.logout", Map::new(), Security::Public)
+            .await?;
         if matches!(
             self.state(),
             SessionState::LoggedOn | SessionState::Subscribed
@@ -623,9 +778,9 @@ impl ApiSession {
         if let Some(id) = subscription_id {
             params.insert("subscriptionId".into(), json!(id));
         }
+        lock(&self.inner.desired).subscription = None;
         self.call("userDataStream.unsubscribe", params, Security::Public)
             .await?;
-        lock(&self.inner.desired).subscription = None;
         if self.state() == SessionState::Subscribed {
             self.inner.set_state(SessionState::LoggedOn);
         }
@@ -921,6 +1076,24 @@ mod tests {
                                 reply(&id, json!({ "serverTime": now_ms() + 5_000 }))
                             }
                             "disconnect.me" => break,
+                            "terminate.me" => {
+                                let terminated = json!({
+                                    "subscriptionId": 0,
+                                    "event": { "e": "eventStreamTerminated", "E": now_ms() }
+                                })
+                                .to_string();
+                                ws.send(Message::Text(terminated.into())).await.unwrap();
+                                reply(&id, json!({}))
+                            }
+                            "shutdown.me" => {
+                                let lead = params["leadMs"].as_u64().unwrap_or(1_000);
+                                let notice = json!({
+                                    "event": { "e": "serverShutdown", "E": now_ms(), "T": now_ms() + lead }
+                                })
+                                .to_string();
+                                ws.send(Message::Text(notice.into())).await.unwrap();
+                                reply(&id, json!({}))
+                            }
                             "session.logon" => {
                                 if !signed {
                                     rejection(&id, 400, -1102, "signature missing")
@@ -983,7 +1156,9 @@ mod tests {
                                     ws.send(Message::Text(banned.into())).await.unwrap();
                                     break;
                                 }
-                                if params["symbol"] == "BUSY" {
+                                if params["symbol"] == "NOSUB" {
+                                    rejection(&id, 400, -2036, "subscription not active")
+                                } else if params["symbol"] == "BUSY" {
                                     json!({
                                         "id": id,
                                         "status": 429,
@@ -1055,15 +1230,31 @@ mod tests {
                                 if params["cancelOrderId"] == 409 {
                                     json!({
                                         "id": id,
-                                        "status": 409,
+                                        "status": 400,
                                         "error": {
-                                            "code": -2021,
-                                            "msg": "Order cancel-replace partially failed.",
+                                            "code": -2022,
+                                            "msg": "Order cancel-replace failed.",
                                             "data": {
                                                 "cancelResult": "FAILURE",
                                                 "newOrderResult": "NOT_ATTEMPTED",
                                                 "cancelResponse": { "code": -2011, "msg": "Unknown order sent." },
                                                 "newOrderResponse": Value::Null
+                                            }
+                                        }
+                                    })
+                                    .to_string()
+                                } else if params["cancelOrderId"] == 2021 {
+                                    json!({
+                                        "id": id,
+                                        "status": 409,
+                                        "error": {
+                                            "code": -2021,
+                                            "msg": "Order cancel-replace partially failed.",
+                                            "data": {
+                                                "cancelResult": "SUCCESS",
+                                                "newOrderResult": "FAILURE",
+                                                "cancelResponse": report(&params, 2021, "CANCELED", "0.00000000"),
+                                                "newOrderResponse": { "code": -1013, "msg": "Filter failure: LOT_SIZE" }
                                             }
                                         }
                                     })
@@ -1633,5 +1824,149 @@ mod tests {
             !matches!(exit, WssExitReason::ConnectionFailed(ref why) if why == "drain timed out"),
             "drain must stop a waiting supervisor: {exit:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_terminated_stream_is_resubscribed() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, mut events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+        session.subscribe_events(None).await.unwrap();
+        let first = events.recv().await.unwrap();
+        assert_eq!(first.event["e"], "outboundAccountPosition");
+
+        session
+            .call("terminate.me", Map::new(), Security::Public)
+            .await
+            .unwrap();
+        let terminated = events.recv().await.unwrap();
+        assert_eq!(terminated.event["e"], "eventStreamTerminated");
+        let restored = wait_until(Duration::from_secs(2), || {
+            session.state() == SessionState::Subscribed
+                && counters.subscriptions.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert!(restored, "state {:?}", session.state());
+        let resumed = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.event["e"], "outboundAccountPosition");
+        assert_eq!(session.generation(), 1);
+
+        session.unsubscribe_events(None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(session.state(), SessionState::LoggedOn);
+        assert_eq!(counters.subscriptions.load(Ordering::Relaxed), 2);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_not_active_answer_resubscribes() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, mut events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+        session.subscribe_events(None).await.unwrap();
+        events.recv().await.unwrap();
+
+        let lost = session
+            .call("order.place", order_params("NOSUB"), Security::Signed)
+            .await
+            .unwrap_err();
+        assert!(matches!(lost, ApiFailure::Rejected(ref e) if e.code == Some(-2036)));
+        let restored = wait_until(Duration::from_secs(2), || {
+            session.state() == SessionState::Subscribed
+                && counters.subscriptions.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert!(restored, "state {:?}", session.state());
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_notice_drains_then_rotates_and_holds_requests() {
+        use crate::framework::transport::rotation_headroom;
+
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+
+        let mut params = Map::new();
+        let lead = rotation_headroom().as_millis() as u64 + 1_500;
+        params.insert("leadMs".into(), json!(lead));
+        session
+            .call("shutdown.me", params, Security::Public)
+            .await
+            .unwrap();
+        let draining = wait_until(Duration::from_secs(3), || {
+            session.state() == SessionState::Draining || session.generation() >= 2
+        })
+        .await;
+        assert!(draining, "state {:?}", session.state());
+
+        session.status().await.unwrap();
+        let restored = wait_until(Duration::from_secs(3), || {
+            session.generation() == 2 && session.state() == SessionState::LoggedOn
+        })
+        .await;
+        assert!(
+            restored,
+            "state {:?} generation {}",
+            session.state(),
+            session.generation()
+        );
+        assert_eq!(session.reconnects(), 1);
+        assert_eq!(counters.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.logons.load(Ordering::Relaxed), 2);
+        assert_eq!(session.status().await.unwrap()["apiKey"], "test-key");
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_partial_cancel_replace_reports_both_halves() {
+        use crate::framework::private::request::{
+            HalfOutcome, ReplaceMode, Side, TimeInForce,
+        };
+
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+
+        let outcome = session
+            .cancel_replace(
+                &CancelReplace {
+                    cancel: OrderRef::Id(2021),
+                    mode: ReplaceMode::StopOnFailure,
+                    new_order: NewOrder::limit(
+                        "BTCUSDT",
+                        Side::Buy,
+                        "1.000".parse::<Decimal>().unwrap(),
+                        "100.00".parse::<Decimal>().unwrap(),
+                        TimeInForce::Gtc,
+                    ),
+                    cancel_new_client_order_id: None,
+                    rate_limit_mode: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome.cancel, HalfOutcome::Success(ref r) if r.order_id == 2021)
+        );
+        assert!(
+            matches!(outcome.new_order, HalfOutcome::Failure(ref e) if e.status == 409 && e.code == Some(-1013))
+        );
+        assert!(!outcome.both_succeeded());
+        session.drain().await;
     }
 }
