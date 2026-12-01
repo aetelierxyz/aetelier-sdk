@@ -9,6 +9,7 @@ entry is edited only to correct a factual error, never to restate its scope.
 ### Promotions
 
 - 2026-11-29 · `ci/release-aarch64-targets` (#36) — the `release` workflow also builds `aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm` and `aarch64-apple-darwin` on `macos-15`; each target attaches on its own, and assets already on the Release are kept.
+- 2026-11-30 · `feature/private-session-hardening` (#37) — the private session waits for the venue penalty gate before a reconnect, publishes its state as a `watch` channel that marks the account state stale, and `close_all` confirms a sweep through `openOrders.status`.
 
 ### Added
 
