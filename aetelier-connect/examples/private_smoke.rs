@@ -9,7 +9,9 @@ use aetelier_connect::framework::private::session::{
     ApiSession, Security, SessionConfig,
 };
 use aetelier_connect::framework::private::sign::{KeyEnv, KeyMaterial};
-use aetelier_connect::framework::private::status::{AccountEvent, ExecutionType};
+use aetelier_connect::framework::private::status::{
+    AccountEvent, AccountState, ExecutionType,
+};
 use rust_decimal::Decimal;
 use serde_json::{Map, json};
 use tokio::sync::mpsc;
@@ -19,6 +21,7 @@ const DEFAULT_SYMBOL: &str = "BTCUSDT";
 const DEFAULT_API_KEY_ENV: &str = "BINANCE_TESTNET_API_KEY";
 const DEFAULT_ED25519_ENV: &str = "BINANCE_TESTNET_ED25519_KEY";
 const EVENT_WAIT: Duration = Duration::from_secs(10);
+const SETTLE_QUIET: Duration = Duration::from_millis(1_500);
 
 struct Args {
     endpoint: String,
@@ -104,8 +107,11 @@ fn halves_text(outcome: &CancelReplaceOutcome) -> String {
     )
 }
 
+type Events = mpsc::Receiver<aetelier_connect::framework::private::api::ApiEvent>;
+
 async fn wait_for_report(
-    events: &mut mpsc::Receiver<aetelier_connect::framework::private::api::ApiEvent>,
+    events: &mut Events,
+    account: &mut AccountState,
     client_order_id: &str,
     wanted: ExecutionType,
 ) -> Result<OrderStatus, String> {
@@ -119,7 +125,11 @@ async fn wait_for_report(
             .await
             .map_err(|_| format!("no {wanted:?} report within {EVENT_WAIT:?}"))?
             .ok_or_else(|| "event channel closed".to_string())?;
-        if let Ok(AccountEvent::Execution(report)) = AccountEvent::parse(&event)
+        let Ok(parsed) = AccountEvent::parse(&event) else {
+            continue;
+        };
+        account.apply_event(&parsed);
+        if let AccountEvent::Execution(report) = parsed
             && (report.client_order_id == client_order_id
                 || report.orig_client_order_id.as_deref() == Some(client_order_id))
             && report.execution_type == wanted
@@ -127,6 +137,21 @@ async fn wait_for_report(
             return Ok(report.status);
         }
     }
+}
+
+async fn settle_events(
+    events: &mut Events,
+    account: &mut AccountState,
+    quiet: Duration,
+) -> usize {
+    let mut applied = 0;
+    while let Ok(Some(event)) = tokio::time::timeout(quiet, events.recv()).await {
+        if let Ok(parsed) = AccountEvent::parse(&event) {
+            account.apply_event(&parsed);
+            applied += 1;
+        }
+    }
+    applied
 }
 
 #[tokio::main]
@@ -186,6 +211,22 @@ async fn main() {
             .subscribe_events(None)
             .await
             .map(|id| format!("subscriptionId {id}"))
+            .map_err(|e| e.to_string()),
+    );
+    let mut account = AccountState::default();
+    all_ok &= step(
+        "account.status",
+        session
+            .account_status(true)
+            .await
+            .map(|snapshot| {
+                account.apply_snapshot(&snapshot, true);
+                format!(
+                    "{} assets with a balance, state {:?}",
+                    snapshot.balances.len(),
+                    account.kind
+                )
+            })
             .map_err(|e| e.to_string()),
     );
     if !all_ok {
@@ -338,9 +379,14 @@ async fn main() {
     if order_id.is_some() {
         all_ok &= step(
             "executionReport NEW",
-            wait_for_report(&mut events, &client_order_id, ExecutionType::New)
-                .await
-                .map(|status| format!("{status:?}")),
+            wait_for_report(
+                &mut events,
+                &mut account,
+                &client_order_id,
+                ExecutionType::New,
+            )
+            .await
+            .map(|status| format!("{status:?}")),
         );
         let mut canceled_by_probe = false;
         if args.probe_cancel_replace {
@@ -435,9 +481,14 @@ async fn main() {
         }
         all_ok &= step(
             "executionReport CANCELED",
-            wait_for_report(&mut events, &client_order_id, ExecutionType::Canceled)
-                .await
-                .map(|status| format!("{status:?}")),
+            wait_for_report(
+                &mut events,
+                &mut account,
+                &client_order_id,
+                ExecutionType::Canceled,
+            )
+            .await
+            .map(|status| format!("{status:?}")),
         );
         all_ok &= step(
             "openOrders.status",
@@ -452,6 +503,40 @@ async fn main() {
                     format!("{} open, {ours} ours", open.len())
                 })
                 .map_err(|e| e.to_string()),
+        );
+        let settled = settle_events(&mut events, &mut account, SETTLE_QUIET).await;
+        all_ok &= step(
+            "account consistency",
+            session
+                .account_consistency(&mut account, |_| Decimal::ZERO)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|measured| {
+                    if !measured.comparable {
+                        Err(format!(
+                            "not comparable: state {:?} after {settled} events",
+                            account.kind
+                        ))
+                    } else if measured.incident {
+                        let drifts: Vec<String> = measured
+                            .drifts
+                            .iter()
+                            .map(|d| format!("{} by {}", d.asset, decimal_text(d.difference)))
+                            .collect();
+                        Err(format!(
+                            "incident {}: {} after {settled} events, state {:?}",
+                            account.incidents,
+                            drifts.join(", "),
+                            account.kind
+                        ))
+                    } else {
+                        Ok(format!(
+                            "{} assets compared, {} skipped, {settled} events applied, no drift",
+                            measured.compared,
+                            measured.skipped.len()
+                        ))
+                    }
+                }),
         );
     }
 

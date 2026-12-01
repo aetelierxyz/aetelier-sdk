@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::api::ApiEvent;
@@ -225,7 +226,7 @@ impl AccountEvent {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OwnOrderState {
     Intended,
     Sent,
@@ -235,7 +236,7 @@ pub enum OwnOrderState {
     Done,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnOrder {
     pub intent: NewOrder,
     pub client_order_id: String,
@@ -427,6 +428,39 @@ pub enum AccountStateKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalanceDrift {
+    pub asset: String,
+    pub derived: AssetBalance,
+    pub observed: AssetBalance,
+    pub difference: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consistency {
+    pub comparable: bool,
+    pub compared: usize,
+    pub skipped: Vec<String>,
+    pub drifts: Vec<BalanceDrift>,
+    pub incident: bool,
+}
+
+impl Consistency {
+    fn not_comparable() -> Self {
+        Self {
+            comparable: false,
+            compared: 0,
+            skipped: Vec::new(),
+            drifts: Vec::new(),
+            incident: false,
+        }
+    }
+
+    pub fn is_consistent(&self) -> bool {
+        self.comparable && self.drifts.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountState {
     pub kind: AccountStateKind,
     pub balances: BTreeMap<String, AssetBalance>,
@@ -435,6 +469,7 @@ pub struct AccountState {
     pub dirty_assets: BTreeSet<String>,
     pub maker_commission: Option<Decimal>,
     pub taker_commission: Option<Decimal>,
+    pub incidents: u64,
 }
 
 impl Default for AccountState {
@@ -447,7 +482,16 @@ impl Default for AccountState {
             dirty_assets: BTreeSet::new(),
             maker_commission: None,
             taker_commission: None,
+            incidents: 0,
         }
+    }
+}
+
+fn zero_balance(asset: &str) -> AssetBalance {
+    AssetBalance {
+        asset: asset.to_string(),
+        free: Decimal::ZERO,
+        locked: Decimal::ZERO,
     }
 }
 
@@ -543,6 +587,71 @@ impl AccountState {
     pub fn within_residual(&self, asset: &str, bound: Decimal) -> Option<bool> {
         let balance = self.trusted_balance(asset)?;
         Some(balance.locked.is_zero() && balance.free + balance.locked <= bound)
+    }
+
+    pub fn check_consistency(
+        &mut self,
+        fresh: &AccountSnapshot,
+        bound_for: impl Fn(&str) -> Decimal,
+    ) -> Consistency {
+        let comparable = self.kind == AccountStateKind::Live
+            && fresh
+                .update_time
+                .is_none_or(|taken| taken >= self.last_event_time);
+        if !comparable {
+            return Consistency::not_comparable();
+        }
+        let assets: BTreeSet<String> = self
+            .balances
+            .keys()
+            .cloned()
+            .chain(fresh.balances.iter().map(|b| b.asset.clone()))
+            .collect();
+        let mut skipped = Vec::new();
+        let mut drifts = Vec::new();
+        let mut compared = 0;
+        for asset in assets {
+            if self.dirty_assets.contains(&asset) {
+                skipped.push(asset);
+                continue;
+            }
+            let derived = self
+                .balances
+                .get(&asset)
+                .cloned()
+                .unwrap_or_else(|| zero_balance(&asset));
+            let observed = fresh
+                .balance(&asset)
+                .map(|b| AssetBalance {
+                    asset: b.asset.clone(),
+                    free: b.free,
+                    locked: b.locked,
+                })
+                .unwrap_or_else(|| zero_balance(&asset));
+            compared += 1;
+            let difference = (derived.free - observed.free).abs()
+                + (derived.locked - observed.locked).abs();
+            if difference > bound_for(&asset) {
+                drifts.push(BalanceDrift {
+                    asset,
+                    derived,
+                    observed,
+                    difference,
+                });
+            }
+        }
+        let incident = !drifts.is_empty();
+        if incident {
+            self.incidents += 1;
+            self.kind = AccountStateKind::Stale;
+        }
+        Consistency {
+            comparable: true,
+            compared,
+            skipped,
+            drifts,
+            incident,
+        }
     }
 }
 
@@ -898,5 +1007,99 @@ mod tests {
 
         account.apply_snapshot(&snapshot(2000), true);
         assert_eq!(account.trusted_balance("BTC").unwrap().free, d("1"));
+    }
+
+    #[test]
+    fn a_consistent_snapshot_measures_clean_and_leaves_the_state_live() {
+        let mut account = AccountState::default();
+        assert!(
+            !account
+                .check_consistency(&snapshot(1000), |_| Decimal::ZERO)
+                .comparable,
+            "an unknown state is not comparable"
+        );
+        account.apply_snapshot(&snapshot(1000), true);
+        account.apply_event(&position(1500, "BTC", "0.5", "0.5"));
+
+        let older = account.check_consistency(&snapshot(1200), |_| Decimal::ZERO);
+        assert!(
+            !older.comparable,
+            "a snapshot older than the last event is not compared"
+        );
+        assert_eq!(account.incidents, 0);
+        assert_eq!(account.kind, AccountStateKind::Live);
+
+        let mut fresh = snapshot(2000);
+        fresh.balances[0].free = d("0.5");
+        fresh.balances[0].locked = d("0.5");
+        let clean = account.check_consistency(&fresh, |_| Decimal::ZERO);
+        assert!(clean.is_consistent(), "{clean:?}");
+        assert_eq!(clean.compared, 2);
+        assert!(clean.skipped.is_empty());
+        assert!(!clean.incident);
+        assert_eq!(account.kind, AccountStateKind::Live);
+        assert_eq!(account.incidents, 0);
+    }
+
+    #[test]
+    fn a_drift_beyond_the_bound_is_a_counted_incident_that_forces_stale() {
+        let mut account = AccountState::default();
+        account.apply_snapshot(&snapshot(1000), true);
+
+        let mut fresh = snapshot(2000);
+        fresh.balances[1].free = d("99.9");
+        let measured = account.check_consistency(&fresh, |_| Decimal::ZERO);
+        assert!(measured.comparable && measured.incident, "{measured:?}");
+        assert_eq!(measured.drifts.len(), 1);
+        let drift = &measured.drifts[0];
+        assert_eq!(drift.asset, "USDT");
+        assert_eq!(drift.derived.free, d("100"));
+        assert_eq!(drift.observed.free, d("99.9"));
+        assert_eq!(drift.difference, d("0.1"));
+        assert_eq!(account.kind, AccountStateKind::Stale);
+        assert_eq!(account.incidents, 1);
+        assert_eq!(
+            account.balance("USDT").unwrap().free,
+            d("100"),
+            "no silent correction"
+        );
+        assert_eq!(account.trusted_balance("USDT"), None);
+
+        account.apply_snapshot(&fresh, true);
+        assert_eq!(account.kind, AccountStateKind::Live);
+        assert_eq!(account.trusted_balance("USDT").unwrap().free, d("99.9"));
+        assert_eq!(account.incidents, 1, "the count survives the recovery");
+    }
+
+    #[test]
+    fn a_drift_within_the_bound_a_dirty_asset_and_an_omitted_zero_are_not_incidents() {
+        let mut account = AccountState::default();
+        account.apply_snapshot(&snapshot(1000), true);
+        account.apply_event(&AccountEvent::BalanceDelta(BalanceDelta {
+            event_time: 1100,
+            asset: "BTC".into(),
+            delta: d("0.2"),
+            clear_time: 1100,
+        }));
+        account.apply_event(&position(1200, "ETH", "0", "0"));
+
+        let mut fresh = snapshot(2000);
+        fresh.balances[1].free = d("100.05");
+        let measured = account.check_consistency(&fresh, |asset| {
+            if asset == "USDT" {
+                d("0.1")
+            } else {
+                Decimal::ZERO
+            }
+        });
+        assert!(measured.comparable, "{measured:?}");
+        assert!(!measured.incident, "{measured:?}");
+        assert_eq!(measured.skipped, vec!["BTC".to_string()]);
+        assert_eq!(
+            measured.compared, 2,
+            "USDT and the zero ETH the snapshot omits"
+        );
+        assert_eq!(account.kind, AccountStateKind::Live);
+        assert_eq!(account.incidents, 0);
     }
 }
