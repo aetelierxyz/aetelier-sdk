@@ -1,4 +1,4 @@
-![aetelier](assets/images/aetelier-github-social-1280x640-light.png)
+![aetelier_banner](https://github.com/aetelierxyz/.github/blob/main/aetelier-github-reduced-banner-1400x350-light.png)
 
 <br>
 
