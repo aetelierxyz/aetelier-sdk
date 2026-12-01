@@ -30,6 +30,19 @@
 //! | [`meters`] | Instrument definitions and recording helpers |
 //! | [`exporters`] | Exporter selection and `MeterProvider` construction |
 
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_lossless,
+        clippy::dbg_macro,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used,
+        unreachable_pub
+    )
+)]
+
 pub mod attributes;
 pub mod exporters;
 pub mod meters;

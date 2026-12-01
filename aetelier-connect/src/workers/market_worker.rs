@@ -2165,7 +2165,7 @@ fn feed_coinbase(
                 return;
             };
             let ts_us: u64 = chrono::DateTime::parse_from_rfc3339(&resp.timestamp)
-                .map(|dt| dt.timestamp_micros() as u64)
+                .map(|dt| crate::framework::model::venue_epoch(dt.timestamp_micros()))
                 .unwrap_or(0);
 
             use aetelier_types::orderbooks::f64_to_decimal;
@@ -2257,7 +2257,7 @@ fn feed_kraken(
                 return;
             };
             let ts_us: u64 = chrono::DateTime::parse_from_rfc3339(&book.timestamp)
-                .map(|dt| dt.timestamp_micros() as u64)
+                .map(|dt| crate::framework::model::venue_epoch(dt.timestamp_micros()))
                 .unwrap_or(0);
 
             use aetelier_types::orderbooks::f64_to_decimal;

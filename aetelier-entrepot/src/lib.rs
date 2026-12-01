@@ -33,6 +33,19 @@
 //! counters, and `verify_integrity` is the check applied to every body.
 //! `ObjectSource` and `LocalDirSource` cover the offline path.
 
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_lossless,
+        clippy::dbg_macro,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used,
+        unreachable_pub
+    )
+)]
+
 pub mod codec;
 pub mod download;
 pub mod error;
@@ -47,3 +60,7 @@ pub use s3::{
     FetchedObject, S3Client, S3Config, TransferSnapshot, TransferStats, verify_integrity,
 };
 pub use source::{LocalDirSource, ObjectMeta, ObjectSource};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

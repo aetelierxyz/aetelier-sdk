@@ -39,6 +39,25 @@ large_enum_variant = "allow"
 too_many_arguments = "allow"
 ```
 
+Every library and binary crate root also sets the block below. It applies to
+production code only: unit tests, integration tests, examples and benches are
+outside it.
+
+```rust
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_lossless,
+        clippy::dbg_macro,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used,
+        unreachable_pub
+    )
+)]
+```
+
 ## rustfmt.toml
 
 Consider all defaults to be present, and, the following changed:

@@ -1,0 +1,12 @@
+[files]
+extend-exclude = ["aetelier-connect/datasets/"]
+
+[default]
+extend-ignore-re = ["1ueGcxLPRx1Tr"]
+
+[default.extend-words]
+cummulative = "cummulative"
+endpiont = "endpiont"
+mis = "mis"
+nd = "nd"
+unparseable = "unparseable"

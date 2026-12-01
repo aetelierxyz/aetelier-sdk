@@ -136,6 +136,15 @@ pub enum BuildError {
     },
 }
 
+impl BuildError {
+    pub(crate) fn not_decimal(field: &'static str, value: f64) -> Self {
+        Self::InvalidField {
+            field,
+            reason: format!("{value} is not representable as a decimal"),
+        }
+    }
+}
+
 /// Errors related to data loading operations.
 #[derive(Error, Debug)]
 pub enum LoaderError {

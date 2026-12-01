@@ -130,6 +130,28 @@ pub(crate) fn epoch_to_us(v: u64) -> u64 {
     }
 }
 
+static CLAMPED_VENUE_TIMES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn venue_epoch(signed: i64) -> u64 {
+    match u64::try_from(signed) {
+        Ok(value) => value,
+        Err(_) => {
+            let clamped = CLAMPED_VENUE_TIMES
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if clamped.is_power_of_two() {
+                tracing::warn!(clamped, value = signed, "venue_time.negative_clamped");
+            }
+            0
+        }
+    }
+}
+
+pub fn clamped_venue_times() -> u64 {
+    CLAMPED_VENUE_TIMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// OrderBook FSM state: `Empty → Synced ⇄ Gapped → Closed`. A gap is a
 /// recoverable state: the book is invalid until a re-seed reconciles it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1159,6 +1181,15 @@ mod tests {
             false,
         ));
         assert!(err.is_err() || book.state() != OrderBookState::Synced);
+    }
+
+    #[test]
+    fn venue_epoch_keeps_a_valid_value_and_counts_a_negative_one_as_absent() {
+        assert_eq!(venue_epoch(1_700_000_000_000_000), 1_700_000_000_000_000);
+        assert_eq!(venue_epoch(0), 0);
+        let before = clamped_venue_times();
+        assert_eq!(venue_epoch(-1), 0);
+        assert!(clamped_venue_times() > before);
     }
 
     #[test]

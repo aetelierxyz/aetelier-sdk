@@ -369,8 +369,8 @@ impl MarketSynchronizer {
     ///
     /// Returns the number of snapshots emitted.
     fn advance_grid(&mut self, ts_us: u128) -> usize {
-        let current_period = (ts_us.saturating_sub(self.emission_delay_us as u128)
-            / self.period_us as u128) as u64;
+        let current_period = (ts_us.saturating_sub(u128::from(self.emission_delay_us))
+            / u128::from(self.period_us)) as u64;
 
         let prev_period = match self.clock_period {
             Some(p) => p,
@@ -462,7 +462,7 @@ impl MarketSynchronizer {
         if self.clock_mode != ClockMode::ExternalClock {
             return 0;
         }
-        self.advance_grid(ts_us as u128)
+        self.advance_grid(u128::from(ts_us))
     }
 
     pub fn on_slot_tick(&mut self, block_time_us: u64) -> usize {
@@ -473,7 +473,7 @@ impl MarketSynchronizer {
         if self.clock_mode != ClockMode::SlotDriven {
             return 0;
         }
-        self.advance_grid(block_time_us as u128)
+        self.advance_grid(u128::from(block_time_us))
     }
 
     /// Feed an orderbook snapshot.
@@ -507,9 +507,9 @@ impl MarketSynchronizer {
         }
 
         // --- OrderbookDriven: original per-symbol grid logic ----------------
-        let ts_us = exchange_ts_us as u128;
-        let current_period = (ts_us.saturating_sub(self.emission_delay_us as u128)
-            / self.period_us as u128) as u64;
+        let ts_us = u128::from(exchange_ts_us);
+        let current_period = (ts_us.saturating_sub(u128::from(self.emission_delay_us))
+            / u128::from(self.period_us)) as u64;
 
         let prev_period = match self.last_period.get(&key) {
             Some(&p) => p,
@@ -586,7 +586,7 @@ impl MarketSynchronizer {
         self.current_trades.push(trade);
 
         if self.clock_mode == ClockMode::TradeDriven {
-            self.advance_grid(ts_us as u128)
+            self.advance_grid(u128::from(ts_us))
         } else {
             0
         }
@@ -611,7 +611,7 @@ impl MarketSynchronizer {
         self.current_liquidations.push(liq);
 
         if self.clock_mode == ClockMode::LiquidationDriven {
-            self.advance_grid(ts_us as u128)
+            self.advance_grid(u128::from(ts_us))
         } else {
             0
         }

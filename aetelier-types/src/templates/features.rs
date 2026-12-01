@@ -32,6 +32,7 @@ impl FeatureConfig {
 
 /// Builder for constructing [`FeatureConfig`] instances with validation.
 #[derive(Debug, Deserialize, Clone)]
+#[must_use]
 pub struct FeatureConfigBuilder {
     /// Unique identifier for the feature.
     pub id: Option<String>,

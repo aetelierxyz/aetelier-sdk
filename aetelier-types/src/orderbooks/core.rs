@@ -213,6 +213,20 @@ impl Orderbook {
         })
     }
 
+    fn level_mut(
+        &mut self,
+        side: OrderSide,
+        price: Decimal,
+    ) -> Result<&mut Level, OrderbookError> {
+        match side {
+            OrderSide::Bids => self.bids.get_mut(&price),
+            OrderSide::Asks => self.asks.get_mut(&price),
+        }
+        .ok_or_else(|| OrderbookError::LevelNotFound {
+            price: price.to_string(),
+        })
+    }
+
     // ----------------------------------------- Retrieve an Existing Level -- //
 
     /// If a Level exists, return a cloned version of it.
@@ -330,10 +344,7 @@ impl Orderbook {
             s
         };
 
-        let level = match side {
-            OrderSide::Bids => self.bids.get_mut(&price).unwrap(),
-            OrderSide::Asks => self.asks.get_mut(&price).unwrap(),
-        };
+        let level = self.level_mut(side, price)?;
 
         let order_idx = level
             .orders
@@ -365,10 +376,7 @@ impl Orderbook {
             .build()
             .map_err(|e| OrderbookError::BuilderError(e.to_string()))?;
 
-        let level = match side {
-            OrderSide::Bids => self.bids.get_mut(&price).unwrap(),
-            OrderSide::Asks => self.asks.get_mut(&price).unwrap(),
-        };
+        let level = self.level_mut(side, price)?;
         level.orders.push(order);
 
         Ok(())
@@ -390,10 +398,7 @@ impl Orderbook {
 
         debug!(?side, "modify_order: order found");
 
-        let level = match side {
-            OrderSide::Bids => self.bids.get_mut(&price).unwrap(),
-            OrderSide::Asks => self.asks.get_mut(&price).unwrap(),
-        };
+        let level = self.level_mut(side, price)?;
 
         let order_idx = level
             .orders
@@ -709,4 +714,9 @@ pub fn decimal_to_f64(d: Decimal) -> f64 {
 #[inline]
 pub fn f64_to_decimal(v: f64) -> Decimal {
     Decimal::from_f64(v).unwrap_or(Decimal::ZERO)
+}
+
+#[inline]
+pub fn try_f64_to_decimal(v: f64) -> Option<Decimal> {
+    Decimal::from_f64(v)
 }

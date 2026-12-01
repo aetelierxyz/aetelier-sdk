@@ -19,6 +19,7 @@ env:
 jobs:
   gates:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -46,6 +47,12 @@ jobs:
           - os: macos-15
             triple: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -70,6 +77,10 @@ jobs:
           for b in md_worker validate rehydrate; do
             cp "target/release/$b" "dist/${b}-${TAG}-${{ matrix.triple }}"
           done
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        if: github.event_name == 'push'
+        with:
+          subject-path: dist/*
       - name: attach to release
         shell: bash
         env:
@@ -85,3 +96,30 @@ jobs:
               gh release upload "$TAG" "$f"
             fi
           done
+
+  checksums:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: install rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-cyclonedx
+      - name: write the SBOM
+        run: cargo cyclonedx --manifest-path aetelier-sdk/Cargo.toml --format json --features parquet,grpc --target all --spec-version 1.5 --override-filename "aetelier-sdk-${TAG}.cdx"
+      - name: checksum and attach
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" --dir dist --pattern "*-${TAG}-*"
+          cp "aetelier-sdk/aetelier-sdk-${TAG}.cdx.json" dist/
+          (cd dist && sha256sum * > ../SHA256SUMS)
+          gh release upload "$TAG" "dist/aetelier-sdk-${TAG}.cdx.json" SHA256SUMS --clobber

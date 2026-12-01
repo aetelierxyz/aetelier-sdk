@@ -179,6 +179,7 @@ impl OrderId {
 /// The `order_id` is derived automatically from `side`, `order_type`,
 /// and `order_ts_us` via [`Order::encode_order_id`].
 #[derive(Debug, Copy, Clone)]
+#[must_use]
 pub struct OrderBuilder {
     order_ts_us: Option<u64>,
     order_type: Option<OrderType>,

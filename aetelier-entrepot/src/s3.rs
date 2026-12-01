@@ -666,13 +666,13 @@ mod tests {
     #[test]
     fn anonymous_mode_sends_no_headers_and_honors_a_path_style_endpoint() {
         let cfg = S3Config::anonymous(
-            "public.bitmex.com",
+            "public.example.com",
             "eu-west-1",
-            Some("https://s3-eu-west-1.amazonaws.com/public.bitmex.com".to_string()),
+            Some("https://s3-eu-west-1.amazonaws.com/public.example.com".to_string()),
         );
         assert_eq!(
             cfg.base_url(),
-            "https://s3-eu-west-1.amazonaws.com/public.bitmex.com"
+            "https://s3-eu-west-1.amazonaws.com/public.example.com"
         );
         assert!(!cfg.requester_pays);
         let client = S3Client::new(cfg);

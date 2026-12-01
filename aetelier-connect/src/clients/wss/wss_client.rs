@@ -188,6 +188,7 @@ where
 ///     .expect("all fields provided");
 /// ```
 #[derive(Clone)]
+#[must_use]
 pub struct WssClientBuilder<D>
 where
     D: WssDecoder,

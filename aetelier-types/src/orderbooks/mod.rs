@@ -12,7 +12,7 @@ pub mod persist;
 /// Orderbook loading targets and result types.
 pub mod target;
 
-pub use core::{Orderbook, decimal_to_f64, f64_to_decimal};
+pub use core::{Orderbook, decimal_to_f64, f64_to_decimal, try_f64_to_decimal};
 pub use delta::{L3Order, NormalizedDelta, OrderbookDelta};
 pub use persist::{OrderbookSnapshot, OutputFormat, PriceLevelRecord};
 pub use target::{

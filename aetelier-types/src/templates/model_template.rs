@@ -26,6 +26,7 @@ impl ModelConfig {
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[must_use]
 pub struct ModelConfigBuilder {
     pub id: Option<String>,
     pub label: Option<Models>,

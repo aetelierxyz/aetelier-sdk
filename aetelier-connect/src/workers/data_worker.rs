@@ -291,19 +291,16 @@ impl DataWorker {
             return false;
         }
         let exchange = self.core.exchange_name();
-        let registered = crate::framework::registry::registry()
+        let Some(adapter) = crate::framework::registry::registry()
             .get(exchange)
-            .is_some();
-        if !registered {
+            .copied()
+        else {
             tracing::warn!(
                 exchange = exchange,
                 "data_worker.framework_ingest.unregistered_venue_fallback_legacy"
             );
             return false;
-        }
-        let adapter = *crate::framework::registry::registry()
-            .get(exchange)
-            .unwrap();
+        };
         let supported = adapter.supported_datatypes();
         use aetelier_types::config::markets::market_config::DeclaredDatatype as DD;
         let dt = self.core.datatypes();

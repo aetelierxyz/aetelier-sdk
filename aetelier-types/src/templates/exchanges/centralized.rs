@@ -48,6 +48,7 @@ impl OrderbookConfig {
 
 /// Builder for constructing OrderbookConfig instances.
 #[derive(Debug, Deserialize, Clone)]
+#[must_use]
 pub struct OrderbookConfigBuilder {
     /// Update frequency in some unit.
     pub update_freq: Option<u64>,

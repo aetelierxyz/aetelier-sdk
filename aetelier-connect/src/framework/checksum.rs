@@ -38,7 +38,7 @@ fn okx_top25(book: &OrderbookDelta) -> i64 {
             parts.push(s.to_string());
         }
     }
-    crc32fast::hash(parts.join(":").as_bytes()) as i32 as i64
+    i64::from(crc32fast::hash(parts.join(":").as_bytes()) as i32)
 }
 
 /// Kraken v2 `book`: CRC32 (unsigned) of the top-10 asks then top-10 bids, each

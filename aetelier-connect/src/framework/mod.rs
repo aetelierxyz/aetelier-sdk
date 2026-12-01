@@ -46,7 +46,7 @@ pub use feed::{Feed, FeedDatatype, FeedId, FeedState};
 pub use model::{
     BookOutput, ChecksumFmt, DomainEvent, Normalizer, OrderBookState,
     ReconstructionModel, RecoveryAction, ResyncNeeded, SeqPredicate, SnapshotSource,
-    SourcedOrderbook, SourcedTradebook, TradeApply, TradeBookState,
+    SourcedOrderbook, SourcedTradebook, TradeApply, TradeBookState, clamped_venue_times,
 };
 pub use protocol::{
     ControlAction, FrameCodec, FramePayload, Heartbeat, Prepared, ProtocolHooks,

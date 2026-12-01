@@ -219,8 +219,8 @@ impl ObSynchronizer {
             self.drop_post_finalize();
             return 0;
         }
-        let ts_us = exchange_ts_us as u128;
-        let current_period = (ts_us / self.period_us as u128) as u64;
+        let ts_us = u128::from(exchange_ts_us);
+        let current_period = (ts_us / u128::from(self.period_us)) as u64;
 
         let key = pair.to_canonical();
         let prev_period = match self.last_period.get(&key) {

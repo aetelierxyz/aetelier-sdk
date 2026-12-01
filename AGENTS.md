@@ -26,6 +26,13 @@ Declared in `aetelier-sdk/Cargo.toml`. Release binaries are built by
 
 Release assets are named `<binary>-<tag>-<triple>`, for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`.
 
+`release.yml` also attaches `SHA256SUMS`, the SHA-256 of every binary and of the SBOM, and `aetelier-sdk-<tag>.cdx.json`, a CycloneDX 1.5 SBOM of the `aetelier-sdk` package with `parquet,grpc` for all targets. Binaries built from a tag push are attested:
+
+```
+shasum -a 256 -c SHA256SUMS --ignore-missing
+gh attestation verify <file> -R aetelierxyz/aetelier-sdk --signer-workflow aetelierxyz/aetelier-sdk/.github/workflows/release.yml
+```
+
 `md_worker` exits `0` after a stop or shutdown, `1` on a startup error, and `78` when every worker ended `Rejected` after a terminal gRPC rejection; a supervisor must not restart it after `78`.
 
 `grpc` compiles in the `solana` venue (`market_type = "onchain"`,

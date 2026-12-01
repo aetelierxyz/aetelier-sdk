@@ -37,6 +37,7 @@ impl FundingRate {
 }
 
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct FundingRateBuilder {
     funding_rate_ts_us: Option<u64>,
     local_funding_ts_us: Option<u64>,
@@ -157,6 +158,7 @@ impl FundingSettlement {
 }
 
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct FundingSettlementBuilder {
     funding_time_us: Option<u64>,
     local_ts_us: Option<u64>,

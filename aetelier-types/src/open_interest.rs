@@ -37,6 +37,7 @@ impl OpenInterest {
 }
 
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct OpenInterestBuilder {
     open_interest_ts_us: Option<u64>,
     local_oi_ts_us: Option<u64>,

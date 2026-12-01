@@ -5,13 +5,13 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "aetelier market-data engine: canonical types, exchange connectivity, columnar I/O, and telemetry in one crate"
-documentation = "https://docs.rs/aetelier-sdk"
+documentation = "https://aetelier.xyz/docs/sdk/"
 readme = "README.md"
 homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-keywords = ["crypto", "framework", "math", "trading"]
-categories = ["data-structures", "development-tools", "finance", "simulation"]
+keywords = ["crypto", "exchange", "market-data", "orderbook", "trading"]
+categories = ["api-bindings", "asynchronous", "finance", "network-programming"]
 include = ["katex-header.html", "Cargo.toml", "LICENSE", "README.md", "src/**/*"]
 publish = false
 
@@ -58,12 +58,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0" }
 thiserror = { version = "1.0" }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["sync"] }
 
 [features]
 default = []

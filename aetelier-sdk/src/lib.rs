@@ -54,6 +54,19 @@
 //! | `parquet` | Parquet read/write plus the `FlushToParquet` persistence surface. |
 //! | `connect` | The `FlushToParquet` trait against live worker output. |
 
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_lossless,
+        clippy::dbg_macro,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used,
+        unreachable_pub
+    )
+)]
+
 pub mod error;
 pub use error::AetelierError;
 
