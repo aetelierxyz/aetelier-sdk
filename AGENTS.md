@@ -97,7 +97,7 @@ confirming read. Client order ids, rounding onto the step and collections of own
 orders are the caller's: the client refuses an order without a client id and mints none.
 
 Binance USDⓈ-M futures: `framework::private::binance_usdm` (`client`, `order`, `account`,
-`symbol`, `events`, `stream`) over `framework::private::rest::SignedRest` and the same session type.
+`symbol`, `events`, `stream`, `state`) over `framework::private::rest::SignedRest` and the same session type.
 `FuturesClient::connect(FuturesConfig::production() or testnet(), KeyMaterial)`;
 orders (`FuturesOrder`: LIMIT, MARKET, GTX post-only, reduce-only), `modify_order`,
 `cancel_order`, `order_status`, `open_orders`, `cancel_all`, `close_all_orders` (both
@@ -115,7 +115,9 @@ the listen key, keeps it alive on a timer, replaces it after -1125 or an expiry 
 opens the socket again after a drop; `EventStream::state` is `Starting`, `Live`,
 `Stale` or `Stopped`, events are covered only while `Live`, `last_loss` names why
 coverage was last lost, and nothing is replayed after a gap. A stop closes the socket and leaves the key; the key is never logged.
-No account or order state is derived from the events yet. The session is not handed out: `state`, `state_changes`,
+`FuturesAccountState` holds balances and positions from a snapshot and the
+`ACCOUNT_UPDATE` events (`Unknown`, `Snapshotted`, `Live`, `Stale`; trusted only while
+`Live`). No order state is derived from the events yet. The session is not handed out: `state`, `state_changes`,
 `is_logged_on`, `budgets`, `ws_call` and `rest()` are the client's own.
 
 A live check against the futures test environment, with the user's own test key
