@@ -113,8 +113,8 @@ position updates, configuration updates, conditional-order updates, margin call,
 expiry; any other name as `Other`, an unreadable event as `Unread`). The SDK obtains
 the listen key, keeps it alive on a timer, replaces it after -1125 or an expiry and
 opens the socket again after a drop; `EventStream::state` is `Starting`, `Live`,
-`Stale` or `Stopped`, events are covered only while `Live`, and nothing is replayed
-after a gap. A stop closes the socket and leaves the key; the key is never logged.
+`Stale` or `Stopped`, events are covered only while `Live`, `last_loss` names why
+coverage was last lost, and nothing is replayed after a gap. A stop closes the socket and leaves the key; the key is never logged.
 No account or order state is derived from the events yet. The session is not handed out: `state`, `state_changes`,
 `is_logged_on`, `budgets`, `ws_call` and `rest()` are the client's own.
 

@@ -43,6 +43,25 @@ pub enum StreamState {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamLoss {
+    KeyRefused { code: Option<i64> },
+    KeyUnavailable,
+    NotOpened,
+    Closed,
+    Silent,
+    KeyExpired,
+    KeyGone,
+    Rotation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyOutcome {
+    Obtained,
+    Refused(Option<i64>),
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamConfig {
     pub base: String,
@@ -65,6 +84,19 @@ impl StreamConfig {
 struct StreamHooks {
     base: String,
     caller: SessionCaller,
+    key: Arc<Mutex<Option<KeyOutcome>>>,
+}
+
+impl StreamHooks {
+    fn record(&self, outcome: KeyOutcome) {
+        *lock(&self.key) = Some(outcome);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[async_trait::async_trait]
@@ -95,16 +127,29 @@ impl ProtocolHooks for StreamHooks {
 
     async fn prepare(&self) -> Result<Prepared, ExchangeError> {
         let unavailable = || ExchangeError::WebSocketError(KEY_UNAVAILABLE.to_string());
-        let answer = self
+        let answer = match self
             .caller
             .call(START_METHOD, Map::new(), Security::ApiKey)
             .await
-            .map_err(|_| unavailable())?;
-        let key = answer
+        {
+            Ok(answer) => answer,
+            Err(failure) => {
+                self.record(match failure {
+                    ApiFailure::Rejected(error) => KeyOutcome::Refused(error.code),
+                    _ => KeyOutcome::Unavailable,
+                });
+                return Err(unavailable());
+            }
+        };
+        let Some(key) = answer
             .get("listenKey")
             .and_then(Value::as_str)
             .filter(|key| !key.is_empty())
-            .ok_or_else(unavailable)?;
+        else {
+            self.record(KeyOutcome::Unavailable);
+            return Err(unavailable());
+        };
+        self.record(KeyOutcome::Obtained);
         Ok(Prepared {
             endpoint_override: Some(format!("{}/ws/{key}", self.base)),
             ..Prepared::default()
@@ -128,6 +173,7 @@ pub struct EventStream {
     state: watch::Receiver<StreamState>,
     shutdown: watch::Sender<bool>,
     losses: Arc<AtomicU64>,
+    last_loss: Arc<Mutex<Option<StreamLoss>>>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -136,6 +182,7 @@ impl fmt::Debug for EventStream {
         f.debug_struct("EventStream")
             .field("state", &self.state())
             .field("losses", &self.losses())
+            .field("last_loss", &self.last_loss())
             .finish_non_exhaustive()
     }
 }
@@ -155,12 +202,14 @@ impl EventStream {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (events_tx, events_rx) = mpsc::channel(EVENT_DEPTH);
         let losses = Arc::new(AtomicU64::new(0));
+        let last_loss = Arc::new(Mutex::new(None));
         let supervised = Supervised {
             config,
             caller,
             state: state_tx,
             events: events_tx,
             losses: Arc::clone(&losses),
+            last_loss: Arc::clone(&last_loss),
         };
         let supervisor = tokio::spawn(supervise(supervised, shutdown_rx));
         (
@@ -168,6 +217,7 @@ impl EventStream {
                 state: state_rx,
                 shutdown: shutdown_tx,
                 losses,
+                last_loss,
                 supervisor: Mutex::new(Some(supervisor)),
             },
             events_rx,
@@ -190,13 +240,13 @@ impl EventStream {
         self.losses.load(Ordering::Relaxed)
     }
 
+    pub fn last_loss(&self) -> Option<StreamLoss> {
+        *lock(&self.last_loss)
+    }
+
     pub async fn stop(self) {
         let _ = self.shutdown.send(true);
-        let supervisor = self
-            .supervisor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let supervisor = lock(&self.supervisor).take();
         if let Some(supervisor) = supervisor {
             let _ = supervisor.await;
         }
@@ -209,6 +259,28 @@ struct Supervised {
     state: watch::Sender<StreamState>,
     events: mpsc::Sender<FuturesEvent>,
     losses: Arc<AtomicU64>,
+    last_loss: Arc<Mutex<Option<StreamLoss>>>,
+}
+
+fn loss_of(
+    restart: Option<StreamLoss>,
+    key: Option<KeyOutcome>,
+    opened: bool,
+    exit: &WssExitReason,
+) -> StreamLoss {
+    if let Some(loss) = restart {
+        return loss;
+    }
+    match key {
+        Some(KeyOutcome::Refused(code)) => StreamLoss::KeyRefused { code },
+        Some(KeyOutcome::Unavailable) | None => StreamLoss::KeyUnavailable,
+        Some(KeyOutcome::Obtained) if !opened => StreamLoss::NotOpened,
+        Some(KeyOutcome::Obtained) => match exit {
+            WssExitReason::Stale { .. } => StreamLoss::Silent,
+            WssExitReason::PlannedRotation { .. } => StreamLoss::Rotation,
+            _ => StreamLoss::Closed,
+        },
+    }
 }
 
 async fn at(deadline: Option<Instant>) {
@@ -248,9 +320,11 @@ async fn supervise(stream: Supervised, mut shutdown: watch::Receiver<bool>) {
         stream.state.send_replace(StreamState::Starting);
         let (frame_tx, mut frame_rx) = mpsc::channel::<(Value, u64)>(FRAME_DEPTH);
         let (stop_tx, stop_rx) = watch::channel(false);
+        let key = Arc::new(Mutex::new(None));
         let hooks = Arc::new(StreamHooks {
             base: stream.config.base.clone(),
             caller: stream.caller.clone(),
+            key: Arc::clone(&key),
         });
         let transport = WssTransport::<StreamHooks, StreamDecoder>::new(
             hooks,
@@ -266,7 +340,7 @@ async fn supervise(stream: Supervised, mut shutdown: watch::Receiver<bool>) {
         ));
 
         let mut live = false;
-        let mut restart_now = false;
+        let mut restart: Option<StreamLoss> = None;
         let mut stopped = *shutdown.borrow();
         let mut shutdown_open = !stopped;
         if stopped {
@@ -290,7 +364,7 @@ async fn supervise(stream: Supervised, mut shutdown: watch::Receiver<bool>) {
                     }
                     if expired {
                         stream.state.send_replace(StreamState::Stale);
-                        restart_now = true;
+                        restart = Some(StreamLoss::KeyExpired);
                         keepalive_at = None;
                         let _ = stop_tx.send(true);
                     }
@@ -299,7 +373,7 @@ async fn supervise(stream: Supervised, mut shutdown: watch::Receiver<bool>) {
                     if metrics.conn_epoch_us() != opened_before {
                         live = true;
                         policy.on_connected();
-                        if !restart_now && !stopped {
+                        if restart.is_none() && !stopped {
                             stream.state.send_replace(StreamState::Live);
                             keepalive_at =
                                 Some(Instant::now() + stream.config.keepalive_interval);
@@ -324,7 +398,7 @@ async fn supervise(stream: Supervised, mut shutdown: watch::Receiver<bool>) {
                         }
                         Some(Err(failure)) if key_gone(&failure) => {
                             stream.state.send_replace(StreamState::Stale);
-                            restart_now = true;
+                            restart = Some(StreamLoss::KeyGone);
                             let _ = stop_tx.send(true);
                         }
                         _ => {
@@ -353,9 +427,11 @@ async fn supervise(stream: Supervised, mut shutdown: watch::Receiver<bool>) {
             stream.state.send_replace(StreamState::Stopped);
             return;
         }
+        let opened = metrics.conn_epoch_us() != opened_before;
+        *lock(&stream.last_loss) = Some(loss_of(restart, *lock(&key), opened, &exit));
         stream.state.send_replace(StreamState::Stale);
         stream.losses.fetch_add(1, Ordering::Relaxed);
-        if restart_now || matches!(exit, WssExitReason::PlannedRotation { .. }) {
+        if restart.is_some() || matches!(exit, WssExitReason::PlannedRotation { .. }) {
             continue;
         }
         let halt = match policy.next_action(&loss_reason(exit)) {
@@ -398,6 +474,7 @@ mod tests {
         keepalives: AtomicUsize,
         gone_once: AtomicBool,
         failing: AtomicBool,
+        refusing: AtomicBool,
     }
 
     async fn key_service() -> (String, Arc<KeyService>) {
@@ -426,6 +503,15 @@ mod tests {
                                 "id": id, "status": 401,
                                 "error": { "code": -2015, "msg": "key missing or signed" }
                             }),
+                            START_METHOD if state.refusing.load(Ordering::SeqCst) => {
+                                json!({
+                                    "id": id, "status": 401,
+                                    "error": {
+                                        "code": -2015,
+                                        "msg": "Invalid API-key, IP, or permissions for action"
+                                    }
+                                })
+                            }
                             START_METHOD => {
                                 let n = state.starts.fetch_add(1, Ordering::SeqCst) + 1;
                                 json!({
@@ -632,6 +718,7 @@ mod tests {
         let hooks = StreamHooks {
             base: base.clone(),
             caller: session.caller(),
+            key: Arc::new(Mutex::new(None)),
         };
         assert_eq!(
             hooks.endpoint_label("ws://host/private/ws/secret-key-1"),
@@ -665,6 +752,7 @@ mod tests {
         let shown = format!("{stream:?} {:?}", fast(base, "stream_test_typed"));
         assert!(!shown.contains("secret-key"), "{shown}");
         assert_eq!(stream.losses(), 0);
+        assert!(stream.last_loss().is_none());
 
         stream.stop().await;
         assert_eq!(*states.borrow(), StreamState::Stopped);
@@ -715,6 +803,7 @@ mod tests {
         );
         assert_eq!(keys.starts.load(Ordering::SeqCst), 2);
         assert_eq!(stream.losses(), 1);
+        assert_eq!(stream.last_loss(), Some(StreamLoss::KeyExpired));
         stream.stop().await;
         session.drain().await;
     }
@@ -762,6 +851,7 @@ mod tests {
             "/private/ws/secret-key-2".to_string()
         );
         assert_eq!(stream.losses(), 1);
+        assert_eq!(stream.last_loss(), Some(StreamLoss::KeyGone));
         stream.stop().await;
         session.drain().await;
     }
@@ -803,6 +893,7 @@ mod tests {
         assert_eq!(keys.starts.load(Ordering::SeqCst), 2);
         assert_eq!(server.paths.lock().unwrap().len(), 2);
         assert_eq!(stream.losses(), 1);
+        assert_eq!(stream.last_loss(), Some(StreamLoss::Closed));
         stream.stop().await;
         session.drain().await;
     }
@@ -853,8 +944,43 @@ mod tests {
         reach(&mut states, StreamState::Stale).await;
         assert!(server.paths.lock().unwrap().is_empty());
         assert!(stream.losses() >= 1);
+        assert_eq!(stream.last_loss(), Some(StreamLoss::KeyUnavailable));
         stream.stop().await;
         assert_eq!(*states.borrow(), StreamState::Stopped);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_and_an_unreachable_stream_say_why_the_stream_is_stale() {
+        let (api, keys) = key_service().await;
+        keys.refusing.store(true, Ordering::SeqCst);
+        let (base, server) = stream_server(Vec::new()).await;
+        let session = session(api, "stream_test_refused");
+        let (stream, _events) =
+            EventStream::open(fast(base, "stream_test_refused"), session.caller());
+        let mut states = stream.state_changes();
+        reach(&mut states, StreamState::Stale).await;
+        assert_eq!(
+            stream.last_loss(),
+            Some(StreamLoss::KeyRefused { code: Some(-2015) })
+        );
+        assert!(server.paths.lock().unwrap().is_empty());
+        assert_eq!(keys.starts.load(Ordering::SeqCst), 0);
+        stream.stop().await;
+
+        keys.refusing.store(false, Ordering::SeqCst);
+        let (stream, _events) = EventStream::open(
+            fast(
+                "ws://127.0.0.1:9/private".to_string(),
+                "stream_test_refused",
+            ),
+            session.caller(),
+        );
+        let mut states = stream.state_changes();
+        reach(&mut states, StreamState::Stale).await;
+        assert_eq!(stream.last_loss(), Some(StreamLoss::NotOpened));
+        assert!(keys.starts.load(Ordering::SeqCst) >= 1);
+        stream.stop().await;
         session.drain().await;
     }
 }

@@ -193,6 +193,59 @@ async fn algo_event(
     }
 }
 
+async fn algo_round_trip(
+    client: &FuturesClient,
+    events: &mut mpsc::Receiver<FuturesEvent>,
+    live: bool,
+    symbol: &str,
+    order: &AlgoOrder,
+    label: &str,
+) {
+    let client_id = order.client_algo_id.clone().unwrap_or_default();
+    let placed = match client.place_algo_order(order).await {
+        Ok(placed) => placed,
+        Err(e) => {
+            note(&format!("algoOrder.place {label}"), Err(e.to_string()));
+            return;
+        }
+    };
+    note(
+        &format!("algoOrder.place {label}"),
+        Ok(format!(
+            "algoId {} status {:?}",
+            placed.algo_id, placed.status
+        )),
+    );
+    if live {
+        note(
+            &format!("ALGO_UPDATE NEW {label}"),
+            algo_event(events, &client_id, AlgoStatus::New).await,
+        );
+    }
+    note(
+        &format!("GET openAlgoOrders {label}"),
+        client
+            .open_algo_orders(Some(symbol))
+            .await
+            .map(|open| format!("{} open", open.len()))
+            .map_err(|e| e.to_string()),
+    );
+    note(
+        &format!("algoOrder.cancel {label}"),
+        client
+            .cancel_algo_order(&AlgoRef::Id(placed.algo_id))
+            .await
+            .map(|gone| format!("code {:?} msg {:?}", gone.code, gone.msg))
+            .map_err(|e| e.to_string()),
+    );
+    if live {
+        note(
+            &format!("ALGO_UPDATE CANCELED {label}"),
+            algo_event(events, &client_id, AlgoStatus::Canceled).await,
+        );
+    }
+}
+
 fn floor_to(value: Decimal, step: Decimal) -> Decimal {
     if step.is_zero() {
         return value;
@@ -444,8 +497,9 @@ async fn main() {
             Ok("Live".to_string())
         } else {
             Err(format!(
-                "not Live within {EVENT_WAIT:?}, state {:?}",
-                stream.state()
+                "not Live within {EVENT_WAIT:?}, state {:?}, last loss {:?}",
+                stream.state(),
+                stream.last_loss()
             ))
         },
     );
@@ -601,8 +655,23 @@ async fn main() {
         .as_ref()
         .map(|rule| floor_to(mark * Decimal::from_str("0.8").unwrap(), rule.step))
         .unwrap_or(mark);
-    let stop_id = format!("{run_id}s");
-    let backstop = AlgoOrder::new(
+    let sized = AlgoOrder::new(
+        symbol,
+        Side::Sell,
+        AlgoKind::StopMarket {
+            trigger_price: trigger,
+        },
+        AlgoSize::Quantity(quantity),
+    )
+    .on_mark_price()
+    .with_client_algo_id(format!("{run_id}q"));
+    println!(
+        "conditional STOP_MARKET SELL {symbol} {} trigger {} on the mark price (client id {run_id}q)",
+        decimal_text(quantity),
+        decimal_text(trigger)
+    );
+    algo_round_trip(&client, &mut events, live, symbol, &sized, "quantity").await;
+    let closing = AlgoOrder::new(
         symbol,
         Side::Sell,
         AlgoKind::StopMarket {
@@ -611,51 +680,20 @@ async fn main() {
         AlgoSize::ClosePosition,
     )
     .on_mark_price()
-    .with_client_algo_id(stop_id.clone());
+    .with_client_algo_id(format!("{run_id}s"));
     println!(
-        "conditional STOP_MARKET SELL close-position {symbol} trigger {} on the mark price (client id {stop_id})",
+        "conditional STOP_MARKET SELL close-position {symbol} trigger {} on the mark price (client id {run_id}s)",
         decimal_text(trigger)
     );
-    match client.place_algo_order(&backstop).await {
-        Ok(placed) => {
-            note(
-                "algoOrder.place",
-                Ok(format!(
-                    "algoId {} status {:?}",
-                    placed.algo_id, placed.status
-                )),
-            );
-            if live {
-                note(
-                    "ALGO_UPDATE NEW",
-                    algo_event(&mut events, &stop_id, AlgoStatus::New).await,
-                );
-            }
-            note(
-                "GET openAlgoOrders",
-                client
-                    .open_algo_orders(Some(symbol))
-                    .await
-                    .map(|open| format!("{} open", open.len()))
-                    .map_err(|e| e.to_string()),
-            );
-            note(
-                "algoOrder.cancel",
-                client
-                    .cancel_algo_order(&AlgoRef::Id(placed.algo_id))
-                    .await
-                    .map(|gone| format!("code {:?} msg {:?}", gone.code, gone.msg))
-                    .map_err(|e| e.to_string()),
-            );
-            if live {
-                note(
-                    "ALGO_UPDATE CANCELED",
-                    algo_event(&mut events, &stop_id, AlgoStatus::Canceled).await,
-                );
-            }
-        }
-        Err(e) => note("algoOrder.place", Err(e.to_string())),
-    }
+    algo_round_trip(
+        &client,
+        &mut events,
+        live,
+        symbol,
+        &closing,
+        "close-position",
+    )
+    .await;
 
     note(
         "POST countdownCancelAll",
