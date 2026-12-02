@@ -223,7 +223,7 @@ impl<H: ProtocolHooks, D: WssDecoder> WssTransport<H, D> {
         // off the shared metrics handle.
         let conn_epoch_us = metrics.next_conn_epoch_us();
         info!(
-            endpoint = %endpoint,
+            endpoint = %self.hooks.endpoint_label(&endpoint),
             conn_epoch_us,
             "framework.wss.connected"
         );

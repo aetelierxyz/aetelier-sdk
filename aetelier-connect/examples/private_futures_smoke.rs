@@ -1,10 +1,19 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use aetelier_connect::framework::private::binance_usdm::client::{
     FuturesClient, FuturesConfig, TESTNET_REST_BASE, TESTNET_WS_ENDPOINT,
 };
+use aetelier_connect::framework::private::binance_usdm::events::{
+    FuturesEvent, FuturesExecutionType,
+};
 use aetelier_connect::framework::private::binance_usdm::order::{
-    AlgoKind, AlgoOrder, AlgoRef, AlgoSize, FuturesOrder, ModifyOrder,
+    AlgoKind, AlgoOrder, AlgoRef, AlgoSize, AlgoStatus, FuturesOrder, ModifyOrder,
+};
+use aetelier_connect::framework::private::binance_usdm::own_order::FuturesOwnOrder;
+use aetelier_connect::framework::private::binance_usdm::state::FuturesAccountState;
+use aetelier_connect::framework::private::binance_usdm::stream::{
+    StreamState, TESTNET_STREAM_BASE,
 };
 use aetelier_connect::framework::private::request::{
     HistoryQuery, OrderRef, Side, decimal_text,
@@ -12,17 +21,24 @@ use aetelier_connect::framework::private::request::{
 use aetelier_connect::framework::private::session::OrderFailure;
 use aetelier_connect::framework::private::sign::{KeyEnv, KeyKind, KeyMaterial};
 use rust_decimal::Decimal;
+use tokio::sync::mpsc;
 
 const DEFAULT_SYMBOL: &str = "BTCUSDT";
 const DEFAULT_API_KEY_ENV: &str = "BINANCE_FUTURES_TESTNET_API_KEY";
 const DEFAULT_ED25519_ENV: &str = "BINANCE_FUTURES_TESTNET_ED25519_KEY";
 const DEFAULT_HMAC_ENV: &str = "BINANCE_FUTURES_TESTNET_HMAC_SECRET";
 const COUNTDOWN_MS: u64 = 120_000;
-const TEST_HOSTS: [&str; 2] = ["testnet.binancefuture.com", "demo-fapi.binance.com"];
+const EVENT_WAIT: Duration = Duration::from_secs(10);
+const TEST_HOSTS: [&str; 3] = [
+    "testnet.binancefuture.com",
+    "demo-fapi.binance.com",
+    "demo-fstream.binance.com",
+];
 
 struct Args {
     ws_endpoint: String,
     rest_base: String,
+    stream_base: String,
     symbol: String,
     api_key_env: String,
     ed25519_env: String,
@@ -34,6 +50,7 @@ fn parse_args() -> Args {
     let mut parsed = Args {
         ws_endpoint: TESTNET_WS_ENDPOINT.to_string(),
         rest_base: TESTNET_REST_BASE.to_string(),
+        stream_base: TESTNET_STREAM_BASE.to_string(),
         symbol: DEFAULT_SYMBOL.to_string(),
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
         ed25519_env: DEFAULT_ED25519_ENV.to_string(),
@@ -44,6 +61,7 @@ fn parse_args() -> Args {
         match flag.as_str() {
             "--ws-endpoint" => parsed.ws_endpoint = value,
             "--rest-base" => parsed.rest_base = value,
+            "--stream-base" => parsed.stream_base = value,
             "--symbol" => parsed.symbol = value,
             "--api-key-env" => parsed.api_key_env = value,
             "--ed25519-key-env" => parsed.ed25519_env = value,
@@ -115,6 +133,139 @@ fn left<T>(outcome: &Result<Vec<T>, OrderFailure>) -> String {
     }
 }
 
+struct Feed {
+    events: mpsc::Receiver<FuturesEvent>,
+    account: FuturesAccountState,
+    own: Option<FuturesOwnOrder>,
+}
+
+fn own_text(feed: &Feed) -> String {
+    feed.own
+        .as_ref()
+        .map_or("not tracked".to_string(), |own| format!("{:?}", own.state))
+}
+
+async fn wait_for_event(
+    feed: &mut Feed,
+    what: &str,
+    wanted: impl Fn(&FuturesEvent) -> bool,
+) -> Result<FuturesEvent, String> {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        let event = match tokio::time::timeout_at(deadline, feed.events.recv()).await {
+            Ok(Some(event)) => event,
+            Ok(None) => return Err("the event stream ended".to_string()),
+            Err(_) => return Err(format!("no {what} within {EVENT_WAIT:?}")),
+        };
+        feed.account.apply_event(&event);
+        if let Some(own) = feed.own.as_mut() {
+            own.apply_event(&event);
+        }
+        if wanted(&event) {
+            return Ok(event);
+        }
+        if let FuturesEvent::Unread { name, error } = event {
+            return Err(format!("{name} could not be read: {error}"));
+        }
+    }
+}
+
+async fn order_event(
+    feed: &mut Feed,
+    client_id: &str,
+    execution: FuturesExecutionType,
+) -> Result<String, String> {
+    let what = format!("ORDER_TRADE_UPDATE {execution:?}");
+    let found = wait_for_event(feed, &what, |event| {
+        matches!(event, FuturesEvent::Order(update)
+            if update.client_order_id == client_id && update.execution_type == execution)
+    })
+    .await?;
+    match found {
+        FuturesEvent::Order(update) => Ok(format!(
+            "status {:?} price {} filled {}",
+            update.status,
+            decimal_text(update.price),
+            decimal_text(update.filled_qty)
+        )),
+        _ => Err("another event".to_string()),
+    }
+}
+
+async fn algo_event(
+    feed: &mut Feed,
+    client_id: &str,
+    status: AlgoStatus,
+) -> Result<String, String> {
+    let what = format!("ALGO_UPDATE {status:?}");
+    let found = wait_for_event(feed, &what, |event| {
+        matches!(event, FuturesEvent::Algo(update)
+            if update.client_algo_id == client_id && update.status == status)
+    })
+    .await?;
+    match found {
+        FuturesEvent::Algo(update) => Ok(format!(
+            "status {:?} trigger {}",
+            update.status,
+            text(update.trigger_price)
+        )),
+        _ => Err("another event".to_string()),
+    }
+}
+
+async fn algo_round_trip(
+    client: &FuturesClient,
+    feed: &mut Feed,
+    live: bool,
+    symbol: &str,
+    order: &AlgoOrder,
+    label: &str,
+) {
+    let client_id = order.client_algo_id.clone().unwrap_or_default();
+    let placed = match client.place_algo_order(order).await {
+        Ok(placed) => placed,
+        Err(e) => {
+            note(&format!("algoOrder.place {label}"), Err(e.to_string()));
+            return;
+        }
+    };
+    note(
+        &format!("algoOrder.place {label}"),
+        Ok(format!(
+            "algoId {} status {:?}",
+            placed.algo_id, placed.status
+        )),
+    );
+    if live {
+        note(
+            &format!("ALGO_UPDATE NEW {label}"),
+            algo_event(feed, &client_id, AlgoStatus::New).await,
+        );
+    }
+    note(
+        &format!("GET openAlgoOrders {label}"),
+        client
+            .open_algo_orders(Some(symbol))
+            .await
+            .map(|open| format!("{} open", open.len()))
+            .map_err(|e| e.to_string()),
+    );
+    note(
+        &format!("algoOrder.cancel {label}"),
+        client
+            .cancel_algo_order(&AlgoRef::Id(placed.algo_id))
+            .await
+            .map(|gone| format!("code {:?} msg {:?}", gone.code, gone.msg))
+            .map_err(|e| e.to_string()),
+    );
+    if live {
+        note(
+            &format!("ALGO_UPDATE CANCELED {label}"),
+            algo_event(feed, &client_id, AlgoStatus::Canceled).await,
+        );
+    }
+}
+
 fn floor_to(value: Decimal, step: Decimal) -> Decimal {
     if step.is_zero() {
         return value;
@@ -132,7 +283,7 @@ fn ceil_to(value: Decimal, step: Decimal) -> Decimal {
 #[tokio::main]
 async fn main() {
     let args = parse_args();
-    for endpoint in [&args.ws_endpoint, &args.rest_base] {
+    for endpoint in [&args.ws_endpoint, &args.rest_base, &args.stream_base] {
         if !is_test_host(endpoint) {
             println!(
                 "FAIL  endpoint: {} is not a known test host and this run places orders",
@@ -155,10 +306,14 @@ async fn main() {
     };
     let key_kind = material.signer.kind();
     println!(
-        "smoke {} {} {} key kind {key_kind:?}",
-        args.ws_endpoint, args.rest_base, args.symbol
+        "smoke {} {} {} {} key kind {key_kind:?}",
+        args.ws_endpoint, args.rest_base, args.stream_base, args.symbol
     );
-    let config = FuturesConfig::new(args.ws_endpoint.clone(), args.rest_base.clone());
+    let config = FuturesConfig::new(
+        args.ws_endpoint.clone(),
+        args.rest_base.clone(),
+        args.stream_base.clone(),
+    );
     let client = match FuturesClient::connect(config, material) {
         Ok(client) => client,
         Err(why) => {
@@ -348,6 +503,49 @@ async fn main() {
             .map_err(|e| e.to_string()),
     );
 
+    let (stream, events) = client.subscribe_events();
+    let mut feed = Feed {
+        events,
+        account: FuturesAccountState::default(),
+        own: None,
+    };
+    let mut stream_states = stream.state_changes();
+    let live = tokio::time::timeout(
+        EVENT_WAIT,
+        stream_states.wait_for(|state| *state == StreamState::Live),
+    )
+    .await
+    .is_ok_and(|reached| reached.is_ok());
+    all_ok &= step(
+        "event stream",
+        if live {
+            Ok("Live".to_string())
+        } else {
+            Err(format!(
+                "not Live within {EVENT_WAIT:?}, state {:?}, last loss {:?}",
+                stream.state(),
+                stream.last_loss()
+            ))
+        },
+    );
+
+    all_ok &= step(
+        "account state",
+        match (client.balances().await, client.positions(None).await) {
+            (Ok(balances), Ok(positions)) => {
+                feed.account
+                    .apply_snapshot(&balances, &positions, stream.is_live());
+                Ok(format!(
+                    "{:?} from a snapshot of {} balances and {} positions",
+                    feed.account.kind,
+                    feed.account.balances.len(),
+                    feed.account.positions.len()
+                ))
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
+        },
+    );
+
     let filters = &rules.filters;
     let below = mark * Decimal::from_str("0.9").unwrap();
     let price = filters
@@ -395,16 +593,29 @@ async fn main() {
         std::process::exit(1);
     }
 
+    let mut own = FuturesOwnOrder::intended(order.clone(), order_id.clone());
+    own.mark_sent();
     match client.place_order(&order, Some(filters), Some(mark)).await {
         Ok(placed) => {
+            own.apply_report(&placed);
+            feed.own = Some(own);
             step(
                 "order.place",
                 Ok(format!(
-                    "orderId {} status {:?} timeInForce {:?}",
-                    placed.order_id, placed.status, placed.time_in_force
+                    "orderId {} status {:?} timeInForce {:?}, own order {}",
+                    placed.order_id,
+                    placed.status,
+                    placed.time_in_force,
+                    own_text(&feed)
                 )),
             );
             let by = OrderRef::Id(placed.order_id);
+            if live {
+                all_ok &= step(
+                    "ORDER_TRADE_UPDATE NEW",
+                    order_event(&mut feed, &order_id, FuturesExecutionType::New).await,
+                );
+            }
             all_ok &= step(
                 "order.status",
                 client
@@ -445,6 +656,13 @@ async fn main() {
                     })
                     .map_err(|e| e.to_string()),
             );
+            if live {
+                all_ok &= step(
+                    "ORDER_TRADE_UPDATE AMENDMENT",
+                    order_event(&mut feed, &order_id, FuturesExecutionType::Amendment)
+                        .await,
+                );
+            }
             all_ok &= step(
                 "GET openOrders",
                 client
@@ -461,11 +679,35 @@ async fn main() {
             );
             all_ok &= step(
                 "order.cancel",
-                client
-                    .cancel_order(symbol, &by)
-                    .await
-                    .map(|canceled| format!("status {:?}", canceled.status))
-                    .map_err(|e| e.to_string()),
+                match client.cancel_order(symbol, &by).await {
+                    Ok(canceled) => {
+                        if let Some(own) = feed.own.as_mut() {
+                            own.apply_report(&canceled);
+                        }
+                        Ok(format!("status {:?}", canceled.status))
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+            );
+            if live {
+                all_ok &= step(
+                    "ORDER_TRADE_UPDATE CANCELED",
+                    order_event(&mut feed, &order_id, FuturesExecutionType::Canceled)
+                        .await,
+                );
+            }
+            all_ok &= step(
+                "own order",
+                match feed.own.as_ref() {
+                    Some(own) if own.is_terminal() => Ok(format!(
+                        "{:?} status {:?} price {} filled {}",
+                        own.state,
+                        own.status,
+                        text(own.price),
+                        decimal_text(own.filled_qty)
+                    )),
+                    _ => Err(own_text(&feed)),
+                },
             );
         }
         Err(e) => {
@@ -479,8 +721,23 @@ async fn main() {
         .as_ref()
         .map(|rule| floor_to(mark * Decimal::from_str("0.8").unwrap(), rule.step))
         .unwrap_or(mark);
-    let stop_id = format!("{run_id}s");
-    let backstop = AlgoOrder::new(
+    let sized = AlgoOrder::new(
+        symbol,
+        Side::Sell,
+        AlgoKind::StopMarket {
+            trigger_price: trigger,
+        },
+        AlgoSize::Quantity(quantity),
+    )
+    .on_mark_price()
+    .with_client_algo_id(format!("{run_id}q"));
+    println!(
+        "conditional STOP_MARKET SELL {symbol} {} trigger {} on the mark price (client id {run_id}q)",
+        decimal_text(quantity),
+        decimal_text(trigger)
+    );
+    algo_round_trip(&client, &mut feed, live, symbol, &sized, "quantity").await;
+    let closing = AlgoOrder::new(
         symbol,
         Side::Sell,
         AlgoKind::StopMarket {
@@ -489,39 +746,12 @@ async fn main() {
         AlgoSize::ClosePosition,
     )
     .on_mark_price()
-    .with_client_algo_id(stop_id.clone());
+    .with_client_algo_id(format!("{run_id}s"));
     println!(
-        "conditional STOP_MARKET SELL close-position {symbol} trigger {} on the mark price (client id {stop_id})",
+        "conditional STOP_MARKET SELL close-position {symbol} trigger {} on the mark price (client id {run_id}s)",
         decimal_text(trigger)
     );
-    match client.place_algo_order(&backstop).await {
-        Ok(placed) => {
-            note(
-                "algoOrder.place",
-                Ok(format!(
-                    "algoId {} status {:?}",
-                    placed.algo_id, placed.status
-                )),
-            );
-            note(
-                "GET openAlgoOrders",
-                client
-                    .open_algo_orders(Some(symbol))
-                    .await
-                    .map(|open| format!("{} open", open.len()))
-                    .map_err(|e| e.to_string()),
-            );
-            note(
-                "algoOrder.cancel",
-                client
-                    .cancel_algo_order(&AlgoRef::Id(placed.algo_id))
-                    .await
-                    .map(|gone| format!("code {:?} msg {:?}", gone.code, gone.msg))
-                    .map_err(|e| e.to_string()),
-            );
-        }
-        Err(e) => note("algoOrder.place", Err(e.to_string())),
-    }
+    algo_round_trip(&client, &mut feed, live, symbol, &closing, "close-position").await;
 
     note(
         "POST countdownCancelAll",
@@ -554,6 +784,22 @@ async fn main() {
             .map(|trades| format!("{} trades", trades.len()))
             .map_err(|e| e.to_string()),
     );
+    all_ok &= step(
+        "account state at the end",
+        if feed.account.is_live() == live {
+            Ok(format!(
+                "{:?}, {} open positions, {} events not applied",
+                feed.account.kind,
+                feed.account.open_positions().count(),
+                feed.account.unapplied_events
+            ))
+        } else {
+            Err(format!("{:?}", feed.account.kind))
+        },
+    );
+    let losses = stream.losses();
+    stream.stop().await;
+    println!("ok    event stream stop: {losses} losses of coverage during the run");
     note(
         "userDataStream.start",
         client

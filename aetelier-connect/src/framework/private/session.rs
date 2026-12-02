@@ -599,6 +599,22 @@ pub struct ApiSession {
     supervisor: Mutex<Option<JoinHandle<WssExitReason>>>,
 }
 
+#[derive(Clone)]
+pub(super) struct SessionCaller {
+    inner: Arc<Inner>,
+}
+
+impl SessionCaller {
+    pub(super) async fn call(
+        &self,
+        method: &str,
+        params: Map<String, Value>,
+        security: Security,
+    ) -> Result<Value, ApiFailure> {
+        self.inner.call(method, params, security).await
+    }
+}
+
 impl fmt::Debug for ApiSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiSession")
@@ -609,14 +625,20 @@ impl fmt::Debug for ApiSession {
     }
 }
 
-async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+pub(super) async fn wait_or_shutdown(
+    delay: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(delay) => false,
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
     }
 }
 
-async fn wait_for_gate(venue: &str, shutdown: &mut watch::Receiver<bool>) -> bool {
+pub(super) async fn wait_for_gate(
+    venue: &str,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
     while let Some(remaining) = penalty_gate(venue).remaining() {
         if wait_or_shutdown(remaining, shutdown).await {
             return true;
@@ -826,6 +848,12 @@ impl ApiSession {
             supervisor: Mutex::new(Some(supervisor)),
         };
         (session, event_rx)
+    }
+
+    pub(super) fn caller(&self) -> SessionCaller {
+        SessionCaller {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     pub fn state(&self) -> SessionState {

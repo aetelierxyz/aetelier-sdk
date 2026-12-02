@@ -5,15 +5,19 @@ use std::time::Duration;
 use reqwest::Method;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::account::{
     AccountConfig, Countdown, FuturesAccount, FuturesBalance, FuturesCommission,
     FuturesTrade, MarkPrice, Position, SymbolBrackets, SymbolConfig,
 };
+use super::events::FuturesEvent;
 use super::order::{
     AlgoCancel, AlgoOrder, AlgoRef, AlgoReport, FuturesOrder, FuturesOrderReport,
     ModifyOrder, order_ref_params,
+};
+use super::stream::{
+    EventStream, KEEPALIVE_INTERVAL, STREAM_BASE, StreamConfig, TESTNET_STREAM_BASE,
 };
 use super::symbol::{FuturesFilters, FuturesSymbol};
 use crate::clients::disconnect::WssExitReason;
@@ -42,28 +46,36 @@ pub const NOTHING_TO_CANCEL: i64 = -2011;
 pub struct FuturesConfig {
     pub ws_endpoint: String,
     pub rest_base: String,
+    pub stream_base: String,
     pub venue: String,
     pub request_timeout: Duration,
     pub recv_window_ms: Option<u64>,
+    pub keepalive_interval: Duration,
 }
 
 impl FuturesConfig {
-    pub fn new(ws_endpoint: impl Into<String>, rest_base: impl Into<String>) -> Self {
+    pub fn new(
+        ws_endpoint: impl Into<String>,
+        rest_base: impl Into<String>,
+        stream_base: impl Into<String>,
+    ) -> Self {
         Self {
             ws_endpoint: ws_endpoint.into(),
             rest_base: rest_base.into(),
+            stream_base: stream_base.into(),
             venue: VENUE.to_string(),
             request_timeout: REQUEST_TIMEOUT,
             recv_window_ms: None,
+            keepalive_interval: KEEPALIVE_INTERVAL,
         }
     }
 
     pub fn production() -> Self {
-        Self::new(WS_ENDPOINT, REST_BASE)
+        Self::new(WS_ENDPOINT, REST_BASE, STREAM_BASE)
     }
 
     pub fn testnet() -> Self {
-        Self::new(TESTNET_WS_ENDPOINT, TESTNET_REST_BASE)
+        Self::new(TESTNET_WS_ENDPOINT, TESTNET_REST_BASE, TESTNET_STREAM_BASE)
     }
 }
 
@@ -86,6 +98,7 @@ impl FuturesCloseAll {
 pub struct FuturesClient {
     ws: ApiSession,
     rest: SignedRest,
+    stream: StreamConfig,
 }
 
 impl fmt::Debug for FuturesClient {
@@ -93,6 +106,7 @@ impl fmt::Debug for FuturesClient {
         f.debug_struct("FuturesClient")
             .field("ws", &self.ws)
             .field("rest", &self.rest)
+            .field("stream", &self.stream)
             .finish()
     }
 }
@@ -126,13 +140,19 @@ impl FuturesClient {
         session.recv_window_ms = config.recv_window_ms;
         session.clock_method = CLOCK_METHOD.to_string();
         session.cost = futures_method_cost;
+        let mut stream = StreamConfig::new(config.stream_base, config.venue.clone());
+        stream.keepalive_interval = config.keepalive_interval;
         let mut rest_config = RestConfig::new(config.rest_base, config.venue);
         rest_config.request_timeout = config.request_timeout;
         rest_config.recv_window_ms = config.recv_window_ms;
         let rest = SignedRest::new(rest_config, Arc::clone(&material))?;
         let (ws, mut events) = ApiSession::connect(session, material);
         tokio::spawn(async move { while events.recv().await.is_some() {} });
-        Ok(Self { ws, rest })
+        Ok(Self { ws, rest, stream })
+    }
+
+    pub fn subscribe_events(&self) -> (EventStream, mpsc::Receiver<FuturesEvent>) {
+        EventStream::open(self.stream.clone(), self.ws.caller())
     }
 
     pub fn rest(&self) -> &SignedRest {
@@ -1077,7 +1097,7 @@ mod tests {
     ) -> (FuturesClient, Arc<RestState>) {
         let ws = mock_ws().await;
         let (rest, state) = mock_rest().await;
-        let mut config = FuturesConfig::new(ws, rest);
+        let mut config = FuturesConfig::new(ws, rest, "ws://127.0.0.1:9");
         config.venue = venue.to_string();
         config.request_timeout = Duration::from_millis(1_500);
         (FuturesClient::connect(config, material).unwrap(), state)

@@ -92,7 +92,7 @@ impl ApiError {
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ws api {}", self.status)?;
+        write!(f, "status {}", self.status)?;
         if let Some(code) = self.code {
             write!(f, " code {code}")?;
         }
