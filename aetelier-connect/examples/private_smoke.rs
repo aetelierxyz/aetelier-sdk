@@ -1,10 +1,14 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use aetelier_connect::framework::private::ids::ClientIdMint;
+use aetelier_connect::framework::private::lists::{
+    ListStatus, NewOrderList, OrderListRef,
+};
 use aetelier_connect::framework::private::request::{
     AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome, HalfOutcome,
-    NewOrder, OrderAnswer, OrderRef, ReplaceMode, Side, SymbolFilters, TimeInForce, dec,
-    decimal_text,
+    HistoryQuery, NewOrder, OrderAnswer, OrderKind, OrderRef, ReplaceMode, Side,
+    SymbolFilters, TimeInForce, dec, decimal_text,
 };
 use aetelier_connect::framework::private::session::{
     ApiSession, OrderFailure, Security, SessionConfig,
@@ -30,6 +34,7 @@ struct Args {
     api_key_env: String,
     ed25519_env: String,
     probe_cancel_replace: bool,
+    signature_subscription: bool,
 }
 
 fn parse_args() -> Args {
@@ -40,10 +45,15 @@ fn parse_args() -> Args {
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
         ed25519_env: DEFAULT_ED25519_ENV.to_string(),
         probe_cancel_replace: false,
+        signature_subscription: false,
     };
     while let Some(flag) = args.next() {
         if flag == "--probe-cancel-replace" {
             parsed.probe_cancel_replace = true;
+            continue;
+        }
+        if flag == "--signature-subscription" {
+            parsed.signature_subscription = true;
             continue;
         }
         let value = args.next().unwrap_or_default();
@@ -168,6 +178,33 @@ async fn wait_for_report(
     }
 }
 
+async fn wait_for_list(
+    events: &mut Events,
+    account: &mut AccountState,
+    list_client_order_id: &str,
+) -> Result<ListStatus, String> {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("no listStatus event within {EVENT_WAIT:?}"));
+        }
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .map_err(|_| format!("no listStatus event within {EVENT_WAIT:?}"))?
+            .ok_or_else(|| "event channel closed".to_string())?;
+        let Ok(parsed) = AccountEvent::parse(&event) else {
+            continue;
+        };
+        account.apply_event(&parsed);
+        if let AccountEvent::ListStatus(status) = parsed
+            && status.list_client_order_id == list_client_order_id
+        {
+            return Ok(status);
+        }
+    }
+}
+
 async fn settle_events(
     events: &mut Events,
     account: &mut AccountState,
@@ -218,30 +255,41 @@ async fn main() {
             .map(|offset| format!("clock offset {offset} ms"))
             .map_err(|e| e.to_string()),
     );
-    all_ok &= step(
-        "session.logon",
-        session
-            .logon()
-            .await
-            .map(|r| format!("authorizedSince {}", r["authorizedSince"]))
-            .map_err(|e| e.to_string()),
-    );
-    all_ok &= step(
-        "session.status",
-        session
-            .status()
-            .await
-            .map(|r| format!("apiKey present {}", !r["apiKey"].is_null()))
-            .map_err(|e| e.to_string()),
-    );
-    all_ok &= step(
-        "userDataStream.subscribe",
-        session
-            .subscribe_events(None)
-            .await
-            .map(|id| format!("subscriptionId {id}"))
-            .map_err(|e| e.to_string()),
-    );
+    if args.signature_subscription {
+        all_ok &= step(
+            "userDataStream.subscribe.signature",
+            session
+                .subscribe_events_signed(None)
+                .await
+                .map(|id| format!("subscriptionId {id}, state {:?}", session.state()))
+                .map_err(|e| e.to_string()),
+        );
+    } else {
+        all_ok &= step(
+            "session.logon",
+            session
+                .logon()
+                .await
+                .map(|r| format!("authorizedSince {}", r["authorizedSince"]))
+                .map_err(|e| e.to_string()),
+        );
+        all_ok &= step(
+            "session.status",
+            session
+                .status()
+                .await
+                .map(|r| format!("apiKey present {}", !r["apiKey"].is_null()))
+                .map_err(|e| e.to_string()),
+        );
+        all_ok &= step(
+            "userDataStream.subscribe",
+            session
+                .subscribe_events(None)
+                .await
+                .map(|id| format!("subscriptionId {id}"))
+                .map_err(|e| e.to_string()),
+        );
+    }
     let mut account = AccountState::default();
     all_ok &= step(
         "account.status",
@@ -676,14 +724,299 @@ async fn main() {
         );
     }
 
+    let mint = match ClientIdMint::new("smk") {
+        Ok(mint) => mint,
+        Err(why) => {
+            println!("FAIL  client id mint: {why}");
+            session.drain().await;
+            std::process::exit(1);
+        }
+    };
+    let rules = match session.symbol_info(&args.symbol).await {
+        Ok(rules) => {
+            step(
+                "exchangeInfo symbol rules",
+                Ok(format!(
+                    "status {} base {} quote {} oco {} oto {} trailing {} max orders {:?} max algo orders {:?}",
+                    rules.status,
+                    rules.base_asset,
+                    rules.quote_asset,
+                    rules.oco_allowed,
+                    rules.oto_allowed,
+                    rules.trailing_stop_allowed,
+                    rules.filters.max_num_orders,
+                    rules.filters.max_num_algo_orders
+                )),
+            );
+            Some(rules)
+        }
+        Err(e) => {
+            all_ok = false;
+            step("exchangeInfo symbol rules", Err(e.to_string()));
+            None
+        }
+    };
     all_ok &= step(
-        "session.logout",
+        "ticker.book",
         session
-            .logout()
+            .book_ticker(&args.symbol)
             .await
-            .map(|_| "done".to_string())
+            .map(|book| {
+                format!(
+                    "bid {} ask {} spread {}",
+                    decimal_text(book.bid_price),
+                    decimal_text(book.ask_price),
+                    decimal_text(book.spread())
+                )
+            })
             .map_err(|e| e.to_string()),
     );
+    all_ok &= step(
+        "account.commission",
+        session
+            .commission(&args.symbol)
+            .await
+            .map(|rates| {
+                format!(
+                    "maker {} taker {} special {} tax {} discount {}",
+                    decimal_text(rates.standard.maker),
+                    decimal_text(rates.standard.taker),
+                    rates.special.is_some(),
+                    rates.tax.is_some(),
+                    rates.discount.is_some()
+                )
+            })
+            .map_err(|e| e.to_string()),
+    );
+    all_ok &= step(
+        "account.rateLimits.orders",
+        session
+            .unfilled_order_count()
+            .await
+            .map(|counts| {
+                counts
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{} of {} per {} {}",
+                            c.count, c.limit, c.interval_num, c.interval
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .map_err(|e| e.to_string()),
+    );
+    all_ok &= step(
+        "allOrders",
+        session
+            .all_orders(
+                &args.symbol,
+                &HistoryQuery {
+                    limit: Some(5),
+                    ..HistoryQuery::default()
+                },
+            )
+            .await
+            .map(|orders| {
+                format!(
+                    "{} orders, last status {:?}",
+                    orders.len(),
+                    orders.last().map(|o| o.status.clone())
+                )
+            })
+            .map_err(|e| e.to_string()),
+    );
+    all_ok &= step(
+        "openOrderLists.status",
+        session
+            .open_order_lists()
+            .await
+            .map(|lists| format!("{} open", lists.len()))
+            .map_err(|e| e.to_string()),
+    );
+
+    let band_ceiling = filters
+        .percent_price
+        .as_ref()
+        .map(|p| p.bid_up * Decimal::from_str("0.95").unwrap())
+        .unwrap_or(Decimal::from_str("1.15").unwrap());
+    let up_factor = band_ceiling.min(Decimal::from_str("1.15").unwrap());
+    let up = floor_to(last * up_factor, tick);
+    if rules.as_ref().is_some_and(|r| r.oco_allowed) && up > last {
+        let mut above = NewOrder::new(
+            args.symbol.clone(),
+            Side::Buy,
+            OrderKind::StopLossLimit {
+                price: up,
+                stop_price: Some(up),
+                time_in_force: TimeInForce::Gtc,
+            },
+        );
+        above.quantity = Some(quantity);
+        let above = above.with_client_order_id(mint.next_id());
+        let below =
+            NewOrder::limit_maker(args.symbol.clone(), Side::Buy, quantity, price)
+                .with_client_order_id(mint.next_id());
+        let list_id = mint.next_id();
+        let oco =
+            NewOrderList::oco(above, below).with_list_client_order_id(list_id.clone());
+        println!(
+            "order list OCO BUY {} {}: stop limit at {}, limit maker at {} (list id {list_id})",
+            args.symbol,
+            decimal_text(quantity),
+            decimal_text(up),
+            decimal_text(price)
+        );
+        match session
+            .place_order_list(&oco, Some(&filters), Some(last))
+            .await
+        {
+            Ok(report) => {
+                step(
+                    "orderList.place.oco",
+                    Ok(format!(
+                        "orderListId {} {} {:?} {:?}, {} orders, {} order reports",
+                        report.order_list_id,
+                        report.contingency_type,
+                        report.list_status_type,
+                        report.list_order_status,
+                        report.orders.len(),
+                        report.order_reports.len()
+                    )),
+                );
+                all_ok &= step(
+                    "listStatus event",
+                    wait_for_list(&mut events, &mut account, &list_id)
+                        .await
+                        .map(|status| {
+                            format!(
+                                "{:?} {:?} reject reason {}",
+                                status.list_status_type,
+                                status.list_order_status,
+                                status.reject_reason
+                            )
+                        }),
+                );
+                all_ok &= step(
+                    "orderList.status",
+                    session
+                        .order_list_status(&OrderListRef::ClientId(list_id.clone()))
+                        .await
+                        .map(|found| {
+                            format!(
+                                "orderListId {} {:?}",
+                                found.order_list_id, found.list_order_status
+                            )
+                        })
+                        .map_err(|e| e.to_string()),
+                );
+                all_ok &= step(
+                    "orderList.cancel",
+                    session
+                        .cancel_order_list(
+                            &args.symbol,
+                            &OrderListRef::Id(report.order_list_id),
+                            None,
+                        )
+                        .await
+                        .map(|done| {
+                            format!(
+                                "{:?} {:?}, {} order reports",
+                                done.list_status_type,
+                                done.list_order_status,
+                                done.order_reports.len()
+                            )
+                        })
+                        .map_err(|e| e.to_string()),
+                );
+            }
+            Err(e) => {
+                all_ok = false;
+                step("orderList.place.oco", Err(e.to_string()));
+                cancel_unread(&session, &args.symbol, &e).await;
+            }
+        }
+    } else {
+        println!(
+            "skip  orderList.place.oco: not allowed on the symbol or no room in the price band"
+        );
+    }
+
+    let trailing_kind = OrderKind::TakeProfitLimit {
+        price,
+        stop_price: None,
+        time_in_force: TimeInForce::Gtc,
+    };
+    let trailing_rule = rules
+        .as_ref()
+        .filter(|r| r.trailing_stop_allowed && r.takes(&trailing_kind))
+        .and_then(|r| r.filters.trailing_delta);
+    if let Some(rule) = trailing_rule {
+        let delta = 500u32.clamp(rule.min_below, rule.max_below);
+        let mut trailing = NewOrder::new(args.symbol.clone(), Side::Buy, trailing_kind);
+        trailing.quantity = Some(quantity);
+        trailing.trailing_delta = Some(delta);
+        let trailing = trailing.with_client_order_id(mint.next_id());
+        println!(
+            "order TAKE_PROFIT_LIMIT BUY {} {} at {} trailing delta {delta}",
+            args.symbol,
+            decimal_text(quantity),
+            decimal_text(price)
+        );
+        match session
+            .place_order(&trailing, Some(&filters), Some(last))
+            .await
+        {
+            Ok(answer) => {
+                step("order.place trailing stop", Ok(answer_text(&answer)));
+                all_ok &= step(
+                    "order.cancel trailing stop",
+                    session
+                        .cancel_order(&CancelOrder::new(
+                            args.symbol.clone(),
+                            OrderRef::Id(answer.order_id()),
+                        ))
+                        .await
+                        .map(|report| {
+                            format!(
+                                "status {:?} type {} stopPrice {:?}",
+                                report.status, report.kind, report.stop_price
+                            )
+                        })
+                        .map_err(|e| e.to_string()),
+                );
+            }
+            Err(e) => {
+                all_ok = false;
+                step("order.place trailing stop", Err(e.to_string()));
+                cancel_unread(&session, &args.symbol, &e).await;
+            }
+        }
+    } else {
+        println!("skip  order.place trailing stop: not allowed on the symbol");
+    }
+    settle_events(&mut events, &mut account, SETTLE_QUIET).await;
+
+    if args.signature_subscription {
+        all_ok &= step(
+            "userDataStream.unsubscribe",
+            session
+                .unsubscribe_events(None)
+                .await
+                .map(|_| format!("state {:?}", session.state()))
+                .map_err(|e| e.to_string()),
+        );
+    } else {
+        all_ok &= step(
+            "session.logout",
+            session
+                .logout()
+                .await
+                .map(|_| "done".to_string())
+                .map_err(|e| e.to_string()),
+        );
+    }
     all_ok &= step("state watch", {
         let watched = *states.borrow_and_update();
         if watched == session.state() {

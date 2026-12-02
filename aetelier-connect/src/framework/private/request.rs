@@ -101,19 +101,19 @@ pub enum OrderKind {
         price: Decimal,
     },
     StopLoss {
-        stop_price: Decimal,
+        stop_price: Option<Decimal>,
     },
     StopLossLimit {
         price: Decimal,
-        stop_price: Decimal,
+        stop_price: Option<Decimal>,
         time_in_force: TimeInForce,
     },
     TakeProfit {
-        stop_price: Decimal,
+        stop_price: Option<Decimal>,
     },
     TakeProfitLimit {
         price: Decimal,
-        stop_price: Decimal,
+        stop_price: Option<Decimal>,
         time_in_force: TimeInForce,
     },
 }
@@ -135,6 +135,16 @@ impl OrderKind {
         matches!(self, Self::Market | Self::MarketQuote { .. })
     }
 
+    pub fn is_stop(&self) -> bool {
+        matches!(
+            self,
+            Self::StopLoss { .. }
+                | Self::StopLossLimit { .. }
+                | Self::TakeProfit { .. }
+                | Self::TakeProfitLimit { .. }
+        )
+    }
+
     pub fn price(&self) -> Option<Decimal> {
         match self {
             Self::Limit { price, .. }
@@ -150,7 +160,7 @@ impl OrderKind {
             Self::StopLoss { stop_price }
             | Self::StopLossLimit { stop_price, .. }
             | Self::TakeProfit { stop_price }
-            | Self::TakeProfitLimit { stop_price, .. } => Some(*stop_price),
+            | Self::TakeProfitLimit { stop_price, .. } => *stop_price,
             _ => None,
         }
     }
@@ -175,7 +185,15 @@ pub struct NewOrder {
     pub response_type: Option<ResponseType>,
     pub stp_mode: Option<StpMode>,
     pub iceberg_qty: Option<Decimal>,
+    #[serde(default)]
+    pub trailing_delta: Option<u32>,
+    #[serde(default)]
+    pub strategy_id: Option<u64>,
+    #[serde(default)]
+    pub strategy_type: Option<u32>,
 }
+
+pub const STRATEGY_TYPE_MIN: u32 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestError {
@@ -183,6 +201,12 @@ pub enum RequestError {
     QuantityNotAllowed,
     IcebergNeedsGtc,
     MissingClientOrderId,
+    MissingTrigger,
+    TrailingNotAllowed,
+    StrategyTypeReserved,
+    SorKind,
+    ListKind(&'static str),
+    ListMismatch(&'static str),
     Filter(FilterViolation),
 }
 
@@ -196,6 +220,27 @@ impl fmt::Display for RequestError {
             Self::IcebergNeedsGtc => f.write_str("an iceberg order needs GTC"),
             Self::MissingClientOrderId => {
                 f.write_str("the order needs a client order id")
+            }
+            Self::MissingTrigger => {
+                f.write_str("a stop order needs a stop price or a trailing delta")
+            }
+            Self::TrailingNotAllowed => {
+                f.write_str("a trailing delta belongs to a stop order only")
+            }
+            Self::StrategyTypeReserved => {
+                write!(f, "a strategy type below {STRATEGY_TYPE_MIN} is reserved")
+            }
+            Self::SorKind => f.write_str(
+                "smart order routing takes limit and base-quantity market orders only",
+            ),
+            Self::ListKind(leg) => {
+                write!(
+                    f,
+                    "the {leg} order of the list has a kind the list does not take"
+                )
+            }
+            Self::ListMismatch(what) => {
+                write!(f, "the orders of the list differ in {what}")
             }
             Self::Filter(v) => write!(f, "filter: {v}"),
         }
@@ -215,6 +260,9 @@ impl NewOrder {
             response_type: None,
             stp_mode: None,
             iceberg_qty: None,
+            trailing_delta: None,
+            strategy_id: None,
+            strategy_type: None,
         }
     }
 
@@ -275,6 +323,10 @@ impl NewOrder {
     }
 
     pub fn validate(&self) -> Result<(), RequestError> {
+        self.validate_leg(false)
+    }
+
+    pub(super) fn validate_leg(&self, in_list: bool) -> Result<(), RequestError> {
         match (&self.kind, self.quantity) {
             (OrderKind::MarketQuote { .. }, Some(_)) => {
                 return Err(RequestError::QuantityNotAllowed);
@@ -283,10 +335,25 @@ impl NewOrder {
             (_, None) => return Err(RequestError::MissingQuantity),
             (_, Some(_)) => {}
         }
+        let maker_in_list = in_list && matches!(self.kind, OrderKind::LimitMaker { .. });
         if self.iceberg_qty.is_some()
             && self.kind.time_in_force() != Some(TimeInForce::Gtc)
+            && !maker_in_list
         {
             return Err(RequestError::IcebergNeedsGtc);
+        }
+        if self.kind.is_stop() {
+            if self.kind.stop_price().is_none() && self.trailing_delta.is_none() {
+                return Err(RequestError::MissingTrigger);
+            }
+        } else if self.trailing_delta.is_some() {
+            return Err(RequestError::TrailingNotAllowed);
+        }
+        if self
+            .strategy_type
+            .is_some_and(|kind| kind < STRATEGY_TYPE_MIN)
+        {
+            return Err(RequestError::StrategyTypeReserved);
         }
         Ok(())
     }
@@ -330,7 +397,23 @@ impl NewOrder {
         if let Some(iceberg) = self.iceberg_qty {
             params.insert("icebergQty".into(), json!(decimal_text(iceberg)));
         }
+        if let Some(delta) = self.trailing_delta {
+            params.insert("trailingDelta".into(), json!(delta));
+        }
+        if let Some(id) = self.strategy_id {
+            params.insert("strategyId".into(), json!(id));
+        }
+        if let Some(kind) = self.strategy_type {
+            params.insert("strategyType".into(), json!(kind));
+        }
         Ok(params)
+    }
+
+    pub fn sor_params(&self) -> Result<Map<String, Value>, RequestError> {
+        if !matches!(self.kind, OrderKind::Limit { .. } | OrderKind::Market) {
+            return Err(RequestError::SorKind);
+        }
+        self.params()
     }
 }
 
@@ -370,6 +453,40 @@ impl RangeStep {
             ));
         }
         Ok(())
+    }
+
+    pub fn floor(&self, value: Decimal) -> Option<Decimal> {
+        if value < self.min {
+            return None;
+        }
+        let capped = if self.max > Decimal::ZERO {
+            value.min(self.max)
+        } else {
+            value
+        };
+        if self.step > Decimal::ZERO {
+            Some(capped - (capped - self.min) % self.step)
+        } else {
+            Some(capped)
+        }
+    }
+
+    pub fn ceil(&self, value: Decimal) -> Option<Decimal> {
+        let raised = value.max(self.min);
+        let stepped = if self.step > Decimal::ZERO {
+            let over = (raised - self.min) % self.step;
+            if over.is_zero() {
+                raised
+            } else {
+                raised - over + self.step
+            }
+        } else {
+            raised
+        };
+        if self.max > Decimal::ZERO && stepped > self.max {
+            return None;
+        }
+        Some(stepped)
     }
 }
 
@@ -416,6 +533,33 @@ impl PercentPriceBySide {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrailingDeltaRule {
+    pub min_above: u32,
+    pub max_above: u32,
+    pub min_below: u32,
+    pub max_below: u32,
+}
+
+impl TrailingDeltaRule {
+    fn check(&self, kind: &OrderKind, side: Side, delta: u32) -> Result<(), String> {
+        let stop_loss = matches!(
+            kind,
+            OrderKind::StopLoss { .. } | OrderKind::StopLossLimit { .. }
+        );
+        let above = stop_loss == (side == Side::Buy);
+        let (min, max) = if above {
+            (self.min_above, self.max_above)
+        } else {
+            (self.min_below, self.max_below)
+        };
+        if delta < min || delta > max {
+            return Err(format!("{delta} outside {min} to {max}"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SymbolFilters {
     pub price: Option<RangeStep>,
@@ -423,6 +567,11 @@ pub struct SymbolFilters {
     pub market_lot: Option<RangeStep>,
     pub notional: Option<NotionalRule>,
     pub percent_price: Option<PercentPriceBySide>,
+    pub trailing_delta: Option<TrailingDeltaRule>,
+    pub max_num_orders: Option<u32>,
+    pub max_num_algo_orders: Option<u32>,
+    pub max_num_iceberg_orders: Option<u32>,
+    pub max_num_order_lists: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,6 +581,7 @@ pub enum FilterViolation {
     MarketLotSize(String),
     Notional(String),
     PercentPrice(String),
+    TrailingDelta(String),
 }
 
 impl fmt::Display for FilterViolation {
@@ -442,6 +592,7 @@ impl fmt::Display for FilterViolation {
             Self::MarketLotSize(why) => write!(f, "MARKET_LOT_SIZE: {why}"),
             Self::Notional(why) => write!(f, "NOTIONAL: {why}"),
             Self::PercentPrice(why) => write!(f, "PERCENT_PRICE_BY_SIDE: {why}"),
+            Self::TrailingDelta(why) => write!(f, "TRAILING_DELTA: {why}"),
         }
     }
 }
@@ -497,6 +648,21 @@ impl SymbolFilters {
                         ("multiplierUp", "multiplierDown"),
                     );
                 }
+                Some("TRAILING_DELTA") => {
+                    filters.trailing_delta = trailing_delta(filter);
+                }
+                Some("MAX_NUM_ORDERS") => {
+                    filters.max_num_orders = count(filter, "maxNumOrders");
+                }
+                Some("MAX_NUM_ALGO_ORDERS") => {
+                    filters.max_num_algo_orders = count(filter, "maxNumAlgoOrders");
+                }
+                Some("MAX_NUM_ICEBERG_ORDERS") => {
+                    filters.max_num_iceberg_orders = count(filter, "maxNumIcebergOrders");
+                }
+                Some("MAX_NUM_ORDER_LISTS") => {
+                    filters.max_num_order_lists = count(filter, "maxNumOrderLists");
+                }
                 _ => {}
             }
         }
@@ -516,6 +682,12 @@ impl SymbolFilters {
         {
             rule.check(order.side, price, reference)
                 .map_err(FilterViolation::PercentPrice)?;
+        }
+        if let (Some(rule), Some(delta)) = (&self.trailing_delta, order.trailing_delta)
+            && order.kind.is_stop()
+        {
+            rule.check(&order.kind, order.side, delta)
+                .map_err(FilterViolation::TrailingDelta)?;
         }
         if let Some(quantity) = order.quantity {
             if let Some(rule) = &self.lot {
@@ -570,8 +742,24 @@ fn range_step(filter: &Value, min: &str, max: &str, step: &str) -> Option<RangeS
     })
 }
 
-fn flag(filter: &Value, key: &str) -> bool {
+pub(super) fn flag(filter: &Value, key: &str) -> bool {
     filter.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub(super) fn count(value: &Value, key: &str) -> Option<u32> {
+    value
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn trailing_delta(filter: &Value) -> Option<TrailingDeltaRule> {
+    Some(TrailingDeltaRule {
+        min_above: count(filter, "minTrailingAboveDelta")?,
+        max_above: count(filter, "maxTrailingAboveDelta")?,
+        min_below: count(filter, "minTrailingBelowDelta")?,
+        max_below: count(filter, "maxTrailingBelowDelta")?,
+    })
 }
 
 fn percent_price(
@@ -600,12 +788,37 @@ pub fn dec(value: Option<&Value>) -> Option<Decimal> {
     }
 }
 
-fn text(value: &Value, key: &str) -> Option<String> {
+pub(super) fn text(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(|v| v.as_str()).map(str::to_owned)
 }
 
-fn integer(value: &Value, key: &str) -> Option<u64> {
+pub(super) fn integer(value: &Value, key: &str) -> Option<u64> {
     value.get(key).and_then(|v| v.as_u64())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryQuery {
+    pub from_id: Option<u64>,
+    pub start_time: Option<u64>,
+    pub end_time: Option<u64>,
+    pub limit: Option<u32>,
+}
+
+impl HistoryQuery {
+    pub fn insert(&self, params: &mut Map<String, Value>, id_key: &str) {
+        if let Some(id) = self.from_id {
+            params.insert(id_key.into(), json!(id));
+        }
+        if let Some(start) = self.start_time {
+            params.insert("startTime".into(), json!(start));
+        }
+        if let Some(end) = self.end_time {
+            params.insert("endTime".into(), json!(end));
+        }
+        if let Some(limit) = self.limit {
+            params.insert("limit".into(), json!(limit));
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -840,7 +1053,7 @@ impl ParseError {
         }
     }
 
-    fn naming(mut self, answer: &Value) -> Self {
+    pub(super) fn naming(mut self, answer: &Value) -> Self {
         self.order_id = integer(answer, "orderId");
         self.client_order_id = text(answer, "clientOrderId");
         self
@@ -862,7 +1075,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-fn required<T>(value: Option<T>, what: &str) -> Result<T, ParseError> {
+pub(super) fn required<T>(value: Option<T>, what: &str) -> Result<T, ParseError> {
     value.ok_or_else(|| ParseError::new(what))
 }
 
@@ -1203,7 +1416,7 @@ mod tests {
             Side::Sell,
             OrderKind::StopLossLimit {
                 price: d("90"),
-                stop_price: d("95"),
+                stop_price: Some(d("95")),
                 time_in_force: TimeInForce::Ioc,
             },
         );
@@ -1212,6 +1425,7 @@ mod tests {
         assert_eq!(params["type"], "STOP_LOSS_LIMIT");
         assert_eq!(params["stopPrice"], "95");
         assert_eq!(params["timeInForce"], "IOC");
+        assert!(params.get("trailingDelta").is_none());
         stop.iceberg_qty = Some(d("1"));
         assert_eq!(stop.params().unwrap_err(), RequestError::IcebergNeedsGtc);
 
@@ -1716,5 +1930,202 @@ mod tests {
             CancelReplaceOutcome::parse(200, &json!({"cancelResult": "SUCCESS"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_trailing_stop_renders_its_delta_and_needs_a_trigger() {
+        let mut trailing = NewOrder::new(
+            "BTCUSDT",
+            Side::Sell,
+            OrderKind::StopLoss { stop_price: None },
+        );
+        trailing.quantity = Some(d("1"));
+        assert_eq!(trailing.params().unwrap_err(), RequestError::MissingTrigger);
+        trailing.trailing_delta = Some(75);
+        let params = trailing.params().unwrap();
+        assert_eq!(params["type"], "STOP_LOSS");
+        assert_eq!(params["trailingDelta"], 75);
+        assert!(params.get("stopPrice").is_none());
+
+        let mut both = NewOrder::new(
+            "BTCUSDT",
+            Side::Sell,
+            OrderKind::TakeProfitLimit {
+                price: d("110"),
+                stop_price: Some(d("105")),
+                time_in_force: TimeInForce::Gtc,
+            },
+        );
+        both.quantity = Some(d("1"));
+        both.trailing_delta = Some(20);
+        let params = both.params().unwrap();
+        assert_eq!(params["stopPrice"], "105");
+        assert_eq!(params["trailingDelta"], 20);
+
+        let mut limit =
+            NewOrder::limit("BTCUSDT", Side::Buy, d("1"), d("100"), TimeInForce::Gtc);
+        limit.trailing_delta = Some(20);
+        assert_eq!(
+            limit.params().unwrap_err(),
+            RequestError::TrailingNotAllowed
+        );
+    }
+
+    #[test]
+    fn strategy_labels_render_and_a_reserved_type_is_refused() {
+        let mut order =
+            NewOrder::limit("BTCUSDT", Side::Buy, d("1"), d("100"), TimeInForce::Gtc);
+        order.strategy_id = Some(7);
+        order.strategy_type = Some(STRATEGY_TYPE_MIN);
+        let params = order.params().unwrap();
+        assert_eq!(params["strategyId"], 7);
+        assert_eq!(params["strategyType"], 1_000_000);
+        order.strategy_type = Some(STRATEGY_TYPE_MIN - 1);
+        assert_eq!(
+            order.params().unwrap_err(),
+            RequestError::StrategyTypeReserved
+        );
+    }
+
+    #[test]
+    fn sor_takes_limit_and_base_quantity_market_orders_only() {
+        let limit =
+            NewOrder::limit("BTCUSDT", Side::Buy, d("1"), d("100"), TimeInForce::Gtc);
+        assert_eq!(limit.sor_params().unwrap()["type"], "LIMIT");
+        let market = NewOrder::market("BTCUSDT", Side::Buy, d("1"));
+        assert_eq!(market.sor_params().unwrap()["type"], "MARKET");
+        let quote = NewOrder::market_quote("BTCUSDT", Side::Buy, d("100"));
+        assert_eq!(quote.sor_params().unwrap_err(), RequestError::SorKind);
+        let maker = NewOrder::limit_maker("BTCUSDT", Side::Buy, d("1"), d("100"));
+        assert_eq!(maker.sor_params().unwrap_err(), RequestError::SorKind);
+    }
+
+    #[test]
+    fn count_filters_and_the_trailing_delta_rule_parse_and_check() {
+        let filters = SymbolFilters::from_exchange_info(&json!({
+            "symbol": "BTCUSDT",
+            "filters": [
+                {"filterType": "MAX_NUM_ORDERS", "maxNumOrders": 200},
+                {"filterType": "MAX_NUM_ALGO_ORDERS", "maxNumAlgoOrders": 5},
+                {"filterType": "MAX_NUM_ICEBERG_ORDERS", "maxNumIcebergOrders": 6},
+                {"filterType": "MAX_NUM_ORDER_LISTS", "maxNumOrderLists": 20},
+                {"filterType": "TRAILING_DELTA", "minTrailingAboveDelta": 10, "maxTrailingAboveDelta": 2000, "minTrailingBelowDelta": 30, "maxTrailingBelowDelta": 1000}
+            ]
+        }));
+        assert_eq!(filters.max_num_orders, Some(200));
+        assert_eq!(filters.max_num_algo_orders, Some(5));
+        assert_eq!(filters.max_num_iceberg_orders, Some(6));
+        assert_eq!(filters.max_num_order_lists, Some(20));
+        assert_eq!(
+            filters.trailing_delta,
+            Some(TrailingDeltaRule {
+                min_above: 10,
+                max_above: 2000,
+                min_below: 30,
+                max_below: 1000,
+            })
+        );
+
+        let stop = |side: Side, kind: OrderKind, delta: u32| {
+            let mut order = NewOrder::new("BTCUSDT", side, kind);
+            order.quantity = Some(d("1"));
+            order.trailing_delta = Some(delta);
+            order
+        };
+        let loss = || OrderKind::StopLoss { stop_price: None };
+        let profit = || OrderKind::TakeProfit { stop_price: None };
+        assert!(filters.check(&stop(Side::Buy, loss(), 10), None).is_ok());
+        assert!(
+            filters
+                .check(&stop(Side::Sell, profit(), 2000), None)
+                .is_ok()
+        );
+        assert!(matches!(
+            filters.check(&stop(Side::Sell, loss(), 10), None),
+            Err(FilterViolation::TrailingDelta(_))
+        ));
+        assert!(matches!(
+            filters.check(&stop(Side::Buy, profit(), 2000), None),
+            Err(FilterViolation::TrailingDelta(_))
+        ));
+        assert!(filters.check(&stop(Side::Sell, loss(), 30), None).is_ok());
+    }
+
+    #[test]
+    fn a_value_rounds_onto_the_step_inside_the_range() {
+        let tick = RangeStep {
+            min: d("0.01"),
+            max: d("1000"),
+            step: d("0.01"),
+        };
+        assert_eq!(tick.floor(d("123.456")), Some(d("123.45")));
+        assert_eq!(tick.ceil(d("123.451")), Some(d("123.46")));
+        assert_eq!(tick.floor(d("123.45")), Some(d("123.45")));
+        assert_eq!(tick.ceil(d("123.45")), Some(d("123.45")));
+        assert_eq!(tick.floor(d("0.001")), None);
+        assert_eq!(tick.ceil(d("0.001")), Some(d("0.01")));
+        assert_eq!(tick.floor(d("5000")), Some(d("1000")));
+        assert_eq!(tick.ceil(d("1000.001")), None);
+
+        let offset = RangeStep {
+            min: d("0.5"),
+            max: Decimal::ZERO,
+            step: d("0.2"),
+        };
+        assert_eq!(offset.floor(d("0.8")), Some(d("0.7")));
+        assert_eq!(offset.ceil(d("0.8")), Some(d("0.9")));
+        assert_eq!(offset.floor(d("100000.6")), Some(d("100000.5")));
+
+        let free = RangeStep {
+            min: Decimal::ZERO,
+            max: Decimal::ZERO,
+            step: Decimal::ZERO,
+        };
+        assert_eq!(free.floor(d("1.2345")), Some(d("1.2345")));
+        assert_eq!(free.ceil(d("1.2345")), Some(d("1.2345")));
+        for value in [d("0.01"), d("7.77"), d("999.99")] {
+            assert!(tick.check(tick.floor(value).unwrap()).is_ok());
+            assert!(tick.check(tick.ceil(value).unwrap()).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_history_query_renders_only_what_is_set() {
+        let mut params = Map::new();
+        HistoryQuery::default().insert(&mut params, "orderId");
+        assert!(params.is_empty());
+        HistoryQuery {
+            from_id: Some(12),
+            start_time: Some(1_700_000_000_000),
+            end_time: None,
+            limit: Some(50),
+        }
+        .insert(&mut params, "fromId");
+        assert_eq!(params["fromId"], 12);
+        assert_eq!(params["startTime"], 1_700_000_000_000u64);
+        assert_eq!(params["limit"], 50);
+        assert!(params.get("endTime").is_none());
+    }
+
+    #[test]
+    fn an_order_stored_before_the_new_fields_still_loads() {
+        let mut order = NewOrder::new(
+            "BTCUSDT",
+            Side::Sell,
+            OrderKind::StopLossLimit {
+                price: d("90"),
+                stop_price: Some(d("95")),
+                time_in_force: TimeInForce::Gtc,
+            },
+        );
+        order.quantity = Some(d("2"));
+        order.client_order_id = Some("a1".into());
+        let mut stored = serde_json::to_value(&order).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        assert!(fields.remove("trailing_delta").is_some());
+        assert!(fields.remove("strategy_id").is_some());
+        assert!(fields.remove("strategy_type").is_some());
+        assert_eq!(stored["kind"]["StopLossLimit"]["stop_price"], "95");
+        assert_eq!(serde_json::from_value::<NewOrder>(stored).unwrap(), order);
     }
 }

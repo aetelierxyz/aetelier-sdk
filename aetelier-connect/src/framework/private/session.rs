@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,16 +13,20 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::api::{
-    ApiDecoder, ApiError, ApiEvent, ApiFrame, ApiHooks, ApiResponse, WS_API_LIFETIME,
+    ApiDecoder, ApiError, ApiEvent, ApiFrame, ApiHooks, ApiResponse, RateLimit,
+    WS_API_LIFETIME,
 };
 use super::budget::{Admission, RequestBudget, WindowUsage, method_cost};
+use super::lists::{NewOrderList, OrderListRef, OrderListReport};
 use super::request::{
     AccountSnapshot, AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome,
-    NewOrder, OrderAnswer, OrderRef, OrderReport, ParseError, RequestError,
+    HistoryQuery, NewOrder, OrderAnswer, OrderRef, OrderReport, ParseError, RequestError,
     SymbolFilters, TradeFill,
 };
 use super::sign::{KeyKind, KeyMaterial, canonical_ws_payload};
+use super::sor::SorReport;
 use super::status::{AccountState, Consistency};
+use super::symbol::{BookTicker, PriceTicker, SymbolCommission, SymbolInfo};
 use crate::clients::disconnect::{DisconnectReason, WssExitReason};
 use crate::clients::reconnect::{ReconnectAction, ReconnectPolicy};
 use crate::framework::budget::SourceMetrics;
@@ -52,6 +56,7 @@ pub enum SessionState {
 pub enum Security {
     Public,
     Signed,
+    Explicit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,10 +208,16 @@ impl SessionConfig {
 
 type Pending = Mutex<HashMap<String, oneshot::Sender<ApiResponse>>>;
 
+#[derive(Debug, Clone, PartialEq)]
+struct Subscription {
+    filter: Option<Value>,
+    signed: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct Desired {
     logged_on: bool,
-    subscription: Option<Option<Value>>,
+    subscription: Option<Subscription>,
 }
 
 struct Inner {
@@ -217,6 +228,7 @@ struct Inner {
     state: watch::Sender<SessionState>,
     stopping: watch::Receiver<bool>,
     rotating: AtomicBool,
+    authenticated: AtomicBool,
     desired: Mutex<Desired>,
     rejected: Mutex<Option<(LogonReason, ApiError)>>,
     budget: Mutex<RequestBudget>,
@@ -275,12 +287,24 @@ impl Inner {
         }
     }
 
-    fn sign(&self, params: &mut Map<String, Value>, state: SessionState) {
+    fn is_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Relaxed)
+    }
+
+    fn unsubscribed_state(&self) -> SessionState {
+        if self.is_authenticated() {
+            SessionState::LoggedOn
+        } else {
+            SessionState::Connected
+        }
+    }
+
+    fn sign(&self, params: &mut Map<String, Value>, explicit: bool) {
         params.insert("timestamp".into(), json!(self.venue_time_ms()));
         if let Some(window) = self.config.recv_window_ms {
             params.insert("recvWindow".into(), json!(window));
         }
-        if !matches!(state, SessionState::LoggedOn | SessionState::Subscribed) {
+        if explicit || !self.is_authenticated() {
             params.insert("apiKey".into(), json!(self.material.api_key.expose()));
             let payload = canonical_ws_payload(params);
             let signature = self.material.signer.sign(payload.as_bytes());
@@ -304,9 +328,11 @@ impl Inner {
                 Admission::Wait(delay) => tokio::time::sleep(delay).await,
             }
         }
-        let state = self.await_sendable().await?;
-        if security == Security::Signed {
-            self.sign(&mut params, state);
+        self.await_sendable().await?;
+        match security {
+            Security::Public => {}
+            Security::Signed => self.sign(&mut params, false),
+            Security::Explicit => self.sign(&mut params, true),
         }
         let id = format!(
             "{}-{}",
@@ -407,6 +433,7 @@ impl Inner {
                 .await
             {
                 Ok(result) => {
+                    self.authenticated.store(true, Ordering::Relaxed);
                     if self.state() == SessionState::Connected {
                         self.set_state(SessionState::LoggedOn);
                     }
@@ -431,20 +458,25 @@ impl Inner {
         }
     }
 
-    async fn do_subscribe(&self, filter: Option<Value>) -> Result<u64, ApiFailure> {
-        if !matches!(
-            self.state(),
-            SessionState::LoggedOn | SessionState::Subscribed
-        ) {
+    async fn do_subscribe(&self, subscription: &Subscription) -> Result<u64, ApiFailure> {
+        if !subscription.signed && !self.is_authenticated() {
             return Err(ApiFailure::NotLoggedOn);
         }
         let mut params = Map::new();
-        if let Some(filter) = filter {
-            params.insert("filter".into(), filter);
+        if let Some(filter) = &subscription.filter {
+            params.insert("filter".into(), filter.clone());
         }
-        let result = self
-            .call("userDataStream.subscribe", params, Security::Public)
-            .await?;
+        let result = if subscription.signed {
+            self.call(
+                "userDataStream.subscribe.signature",
+                params,
+                Security::Explicit,
+            )
+            .await?
+        } else {
+            self.call("userDataStream.subscribe", params, Security::Public)
+                .await?
+        };
         let id = result
             .get("subscriptionId")
             .and_then(|s| s.as_u64())
@@ -457,11 +489,11 @@ impl Inner {
 
     async fn restore_desired(&self) {
         let desired = lock(&self.desired).clone();
-        if desired.logged_on && self.do_logon().await.is_err() {
-            return;
-        }
-        if let Some(filter) = desired.subscription {
-            let _ = self.do_subscribe(filter).await;
+        let logged_on = !desired.logged_on || self.do_logon().await.is_ok();
+        if let Some(subscription) = desired.subscription
+            && (logged_on || subscription.signed)
+        {
+            let _ = self.do_subscribe(&subscription).await;
         }
     }
 
@@ -469,16 +501,16 @@ impl Inner {
         if self.state() != SessionState::Subscribed {
             return false;
         }
-        self.set_state(SessionState::LoggedOn);
+        self.set_state(self.unsubscribed_state());
         true
     }
 
     async fn resubscribe(&self) {
-        let filter = lock(&self.desired).subscription.clone();
-        if let Some(filter) = filter
+        let subscription = lock(&self.desired).subscription.clone();
+        if let Some(subscription) = subscription
             && !*self.stopping.borrow()
         {
-            let _ = self.do_subscribe(filter).await;
+            let _ = self.do_subscribe(&subscription).await;
         }
     }
 }
@@ -583,6 +615,7 @@ async fn supervise(
         ));
         inner.generation.fetch_add(1, Ordering::Relaxed);
         inner.rotating.store(false, Ordering::Relaxed);
+        inner.authenticated.store(false, Ordering::Relaxed);
         inner.set_state(SessionState::Connected);
         let restoring = Arc::clone(&inner);
         let restore = tokio::spawn(async move { restoring.restore_desired().await });
@@ -729,6 +762,7 @@ impl ApiSession {
             state: state_tx,
             stopping: shutdown_rx.clone(),
             rotating: AtomicBool::new(false),
+            authenticated: AtomicBool::new(false),
             desired: Mutex::default(),
             rejected: Mutex::default(),
             budget: Mutex::default(),
@@ -769,6 +803,19 @@ impl ApiSession {
         self.inner.budget_usage()
     }
 
+    async fn exchange_info(
+        &self,
+        params: Map<String, Value>,
+    ) -> Result<Value, ApiFailure> {
+        let info = self.call("exchangeInfo", params, Security::Public).await?;
+        let limits: Vec<RateLimit> = info
+            .get("rateLimits")
+            .and_then(|r| serde_json::from_value(r.clone()).ok())
+            .unwrap_or_default();
+        lock(&self.inner.budget).declare(&limits);
+        Ok(info)
+    }
+
     pub async fn declare_limits(
         &self,
         symbol: Option<&str>,
@@ -777,13 +824,68 @@ impl ApiSession {
         if let Some(symbol) = symbol {
             params.insert("symbol".into(), json!(symbol));
         }
-        let info = self.call("exchangeInfo", params, Security::Public).await?;
-        let limits: Vec<super::api::RateLimit> = info
-            .get("rateLimits")
-            .and_then(|r| serde_json::from_value(r.clone()).ok())
-            .unwrap_or_default();
-        lock(&self.inner.budget).declare(&limits);
+        self.exchange_info(params).await?;
         Ok(self.budget())
+    }
+
+    pub async fn symbol_info(&self, symbol: &str) -> Result<SymbolInfo, OrderFailure> {
+        let mut params = Map::new();
+        params.insert("symbol".into(), json!(symbol));
+        let info = self.exchange_info(params).await?;
+        SymbolInfo::parse_exchange_info(&info)?
+            .into_iter()
+            .find(|found| found.symbol == symbol)
+            .ok_or_else(|| OrderFailure::Parse(ParseError::new("symbols")))
+    }
+
+    pub async fn symbols_info(
+        &self,
+        symbols: &[&str],
+    ) -> Result<Vec<SymbolInfo>, OrderFailure> {
+        let mut params = Map::new();
+        if !symbols.is_empty() {
+            params.insert("symbols".into(), json!(symbols));
+        }
+        let info = self.exchange_info(params).await?;
+        Ok(SymbolInfo::parse_exchange_info(&info)?)
+    }
+
+    pub async fn price(&self, symbol: &str) -> Result<PriceTicker, OrderFailure> {
+        let mut params = Map::new();
+        params.insert("symbol".into(), json!(symbol));
+        let result = self.call("ticker.price", params, Security::Public).await?;
+        Ok(PriceTicker::parse(&result)?)
+    }
+
+    pub async fn prices(
+        &self,
+        symbols: &[&str],
+    ) -> Result<Vec<PriceTicker>, OrderFailure> {
+        let mut params = Map::new();
+        if !symbols.is_empty() {
+            params.insert("symbols".into(), json!(symbols));
+        }
+        let result = self.call("ticker.price", params, Security::Public).await?;
+        Ok(PriceTicker::parse_list(&result)?)
+    }
+
+    pub async fn book_ticker(&self, symbol: &str) -> Result<BookTicker, OrderFailure> {
+        let mut params = Map::new();
+        params.insert("symbol".into(), json!(symbol));
+        let result = self.call("ticker.book", params, Security::Public).await?;
+        Ok(BookTicker::parse(&result)?)
+    }
+
+    pub async fn book_tickers(
+        &self,
+        symbols: &[&str],
+    ) -> Result<Vec<BookTicker>, OrderFailure> {
+        let mut params = Map::new();
+        if !symbols.is_empty() {
+            params.insert("symbols".into(), json!(symbols));
+        }
+        let result = self.call("ticker.book", params, Security::Public).await?;
+        Ok(BookTicker::parse_list(&result)?)
     }
 
     pub fn clock_offset_ms(&self) -> i64 {
@@ -832,18 +934,20 @@ impl ApiSession {
     }
 
     pub async fn logout(&self) -> Result<Value, ApiFailure> {
-        {
+        let keeps_events = {
             let mut desired = lock(&self.inner.desired);
             desired.logged_on = false;
-            desired.subscription = None;
-        }
+            if desired.subscription.as_ref().is_some_and(|s| !s.signed) {
+                desired.subscription = None;
+            }
+            desired.subscription.is_some()
+        };
         let result = self
             .call("session.logout", Map::new(), Security::Public)
             .await?;
-        if matches!(
-            self.state(),
-            SessionState::LoggedOn | SessionState::Subscribed
-        ) {
+        self.inner.authenticated.store(false, Ordering::Relaxed);
+        let subscribed = self.state() == SessionState::Subscribed;
+        if self.state() == SessionState::LoggedOn || (subscribed && !keeps_events) {
             self.inner.set_state(SessionState::Connected);
         }
         Ok(result)
@@ -853,8 +957,27 @@ impl ApiSession {
         &self,
         filter: Option<Value>,
     ) -> Result<u64, ApiFailure> {
-        let id = self.inner.do_subscribe(filter.clone()).await?;
-        lock(&self.inner.desired).subscription = Some(filter);
+        self.subscribe(Subscription {
+            filter,
+            signed: false,
+        })
+        .await
+    }
+
+    pub async fn subscribe_events_signed(
+        &self,
+        filter: Option<Value>,
+    ) -> Result<u64, ApiFailure> {
+        self.subscribe(Subscription {
+            filter,
+            signed: true,
+        })
+        .await
+    }
+
+    async fn subscribe(&self, subscription: Subscription) -> Result<u64, ApiFailure> {
+        let id = self.inner.do_subscribe(&subscription).await?;
+        lock(&self.inner.desired).subscription = Some(subscription);
         Ok(id)
     }
 
@@ -870,7 +993,7 @@ impl ApiSession {
         self.call("userDataStream.unsubscribe", params, Security::Public)
             .await?;
         if self.state() == SessionState::Subscribed {
-            self.inner.set_state(SessionState::LoggedOn);
+            self.inner.set_state(self.inner.unsubscribed_state());
         }
         Ok(())
     }
@@ -1070,6 +1193,151 @@ impl ApiSession {
         let result = self.call("myTrades", params, Security::Signed).await?;
         Ok(TradeFill::parse_list(&result)?)
     }
+
+    pub async fn all_orders(
+        &self,
+        symbol: &str,
+        query: &HistoryQuery,
+    ) -> Result<Vec<OrderReport>, OrderFailure> {
+        let mut params = Map::new();
+        params.insert("symbol".into(), json!(symbol));
+        query.insert(&mut params, "orderId");
+        let result = self.call("allOrders", params, Security::Signed).await?;
+        Ok(OrderReport::parse_list(&result)?)
+    }
+
+    pub async fn commission(
+        &self,
+        symbol: &str,
+    ) -> Result<SymbolCommission, OrderFailure> {
+        let mut params = Map::new();
+        params.insert("symbol".into(), json!(symbol));
+        let result = self
+            .call("account.commission", params, Security::Signed)
+            .await?;
+        Ok(SymbolCommission::parse(&result)?)
+    }
+
+    pub async fn unfilled_order_count(&self) -> Result<Vec<RateLimit>, ApiFailure> {
+        let result = self
+            .call("account.rateLimits.orders", Map::new(), Security::Signed)
+            .await?;
+        let limits: Vec<RateLimit> = serde_json::from_value(result)
+            .map_err(|_| ApiFailure::Malformed("account.rateLimits.orders".into()))?;
+        lock(&self.inner.budget).observe(&limits, self.venue_time_ms());
+        Ok(limits)
+    }
+
+    pub async fn close_all_symbols(
+        &self,
+    ) -> Result<Vec<(String, CloseAll)>, OrderFailure> {
+        let symbols: BTreeSet<String> = self
+            .open_orders(None)
+            .await?
+            .into_iter()
+            .map(|order| order.symbol)
+            .collect();
+        let mut swept = Vec::new();
+        for symbol in symbols {
+            let outcome = self.close_all(&symbol).await?;
+            swept.push((symbol, outcome));
+        }
+        Ok(swept)
+    }
+
+    pub async fn place_order_list(
+        &self,
+        list: &NewOrderList,
+        filters: Option<&SymbolFilters>,
+        reference_price: Option<Decimal>,
+    ) -> Result<OrderListReport, OrderFailure> {
+        list.require_client_order_ids()?;
+        let params = list.params()?;
+        if let Some(filters) = filters {
+            let at_once = list.placed_at_once();
+            for (at, order) in list.orders().into_iter().enumerate() {
+                let reference = if at < at_once { reference_price } else { None };
+                filters
+                    .check(order, reference)
+                    .map_err(RequestError::Filter)?;
+            }
+        }
+        let result = self.call(list.method(), params, Security::Signed).await?;
+        Ok(OrderListReport::parse(&result)?)
+    }
+
+    pub async fn cancel_order_list(
+        &self,
+        symbol: &str,
+        by: &OrderListRef,
+        new_client_order_id: Option<&str>,
+    ) -> Result<OrderListReport, OrderFailure> {
+        let mut params = Map::new();
+        params.insert("symbol".into(), json!(symbol));
+        by.insert(&mut params, "listClientOrderId");
+        if let Some(id) = new_client_order_id {
+            params.insert("newClientOrderId".into(), json!(id));
+        }
+        let result = self
+            .call("orderList.cancel", params, Security::Signed)
+            .await?;
+        Ok(OrderListReport::parse(&result)?)
+    }
+
+    pub async fn order_list_status(
+        &self,
+        by: &OrderListRef,
+    ) -> Result<OrderListReport, OrderFailure> {
+        let mut params = Map::new();
+        by.insert(&mut params, "origClientOrderId");
+        let result = self
+            .call("orderList.status", params, Security::Signed)
+            .await?;
+        Ok(OrderListReport::parse(&result)?)
+    }
+
+    pub async fn open_order_lists(&self) -> Result<Vec<OrderListReport>, OrderFailure> {
+        let result = self
+            .call("openOrderLists.status", Map::new(), Security::Signed)
+            .await?;
+        Ok(OrderListReport::parse_list(&result)?)
+    }
+
+    pub async fn all_order_lists(
+        &self,
+        query: &HistoryQuery,
+    ) -> Result<Vec<OrderListReport>, OrderFailure> {
+        let mut params = Map::new();
+        query.insert(&mut params, "fromId");
+        let result = self.call("allOrderLists", params, Security::Signed).await?;
+        Ok(OrderListReport::parse_list(&result)?)
+    }
+
+    pub async fn place_sor_order(
+        &self,
+        order: &NewOrder,
+        filters: Option<&SymbolFilters>,
+        reference_price: Option<Decimal>,
+    ) -> Result<SorReport, OrderFailure> {
+        order.require_client_order_id()?;
+        if let Some(filters) = filters {
+            filters
+                .check(order, reference_price)
+                .map_err(RequestError::Filter)?;
+        }
+        let params = order.sor_params()?;
+        let result = self
+            .call("sor.order.place", params, Security::Signed)
+            .await?;
+        Ok(SorReport::parse(&result)?)
+    }
+
+    pub async fn test_sor_order(&self, order: &NewOrder) -> Result<Value, OrderFailure> {
+        let params = order.sor_params()?;
+        Ok(self
+            .call("sor.order.test", params, Security::Signed)
+            .await?)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1182,6 +1450,85 @@ mod tests {
             "side": "BUY",
             "workingTime": now_ms(),
             "selfTradePreventionMode": "NONE"
+        })
+    }
+
+    fn listed(method: &str, params: &Value) -> Value {
+        let symbol = params.get("symbol").cloned().unwrap_or(json!("BTCUSDT"));
+        let legs: Vec<(&str, &str)> = match method {
+            "orderList.place.oco" => vec![("above", "NEW"), ("below", "NEW")],
+            "orderList.place.oto" => {
+                vec![("working", "NEW"), ("pending", "PENDING_NEW")]
+            }
+            _ => vec![
+                ("working", "NEW"),
+                ("pendingAbove", "PENDING_NEW"),
+                ("pendingBelow", "PENDING_NEW"),
+            ],
+        };
+        let ack_only = params["newOrderRespType"] == "ACK";
+        let mut orders = Vec::new();
+        let mut reports = Vec::new();
+        for (at, (prefix, status)) in legs.iter().enumerate() {
+            let order_id = 100 + at as u64;
+            let client = params
+                .get(format!("{prefix}ClientOrderId"))
+                .cloned()
+                .unwrap_or(json!(format!("srv-{at}")));
+            orders.push(
+                json!({ "symbol": symbol, "orderId": order_id, "clientOrderId": client }),
+            );
+            let leg = json!({
+                "symbol": symbol,
+                "newClientOrderId": client,
+                "type": params[format!("{prefix}Type")],
+                "price": params.get(format!("{prefix}Price")).cloned().unwrap_or(json!("0"))
+            });
+            let mut body = if ack_only {
+                ack(&leg, order_id)
+            } else {
+                report(&leg, order_id, status, "0.00000000")
+            };
+            body["orderListId"] = json!(77);
+            reports.push(body);
+        }
+        json!({
+            "orderListId": 77,
+            "contingencyType": if method == "orderList.place.oco" { "OCO" } else { "OTO" },
+            "listStatusType": "EXEC_STARTED",
+            "listOrderStatus": "EXECUTING",
+            "listClientOrderId": params.get("listClientOrderId").cloned().unwrap_or(json!("srv-list")),
+            "transactionTime": now_ms(),
+            "symbol": symbol,
+            "orders": orders,
+            "orderReports": reports
+        })
+    }
+
+    fn described(symbol: &Value) -> Value {
+        json!({
+            "symbol": symbol,
+            "status": "TRADING",
+            "baseAsset": "BTC",
+            "baseAssetPrecision": 8,
+            "quoteAsset": "USDT",
+            "quoteAssetPrecision": 8,
+            "orderTypes": ["LIMIT", "LIMIT_MAKER", "MARKET", "STOP_LOSS", "STOP_LOSS_LIMIT"],
+            "icebergAllowed": true,
+            "ocoAllowed": true,
+            "otoAllowed": true,
+            "quoteOrderQtyMarketAllowed": true,
+            "allowTrailingStop": true,
+            "cancelReplaceAllowed": true,
+            "amendAllowed": true,
+            "isSpotTradingAllowed": true,
+            "filters": [
+                { "filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "1000000", "tickSize": "0.01" },
+                { "filterType": "LOT_SIZE", "minQty": "0.001", "maxQty": "9000", "stepSize": "0.001" },
+                { "filterType": "MAX_NUM_ORDERS", "maxNumOrders": 200 }
+            ],
+            "defaultSelfTradePreventionMode": "EXPIRE_MAKER",
+            "allowedSelfTradePreventionModes": ["EXPIRE_MAKER", "EXPIRE_TAKER"]
         })
     }
 
@@ -1382,7 +1729,10 @@ mod tests {
                                         { "rateLimitType": "ORDERS", "interval": "DAY", "intervalNum": 1, "limit": 160000 },
                                         { "rateLimitType": "RAW_REQUESTS", "interval": "MINUTE", "intervalNum": 5, "limit": 61000 }
                                     ],
-                                    "symbols": [{ "symbol": params["symbols"][0], "filters": [] }]
+                                    "symbols": match params["symbols"].as_array() {
+                                        Some(names) => names.iter().map(described).collect::<Vec<_>>(),
+                                        None => vec![described(&params["symbol"])],
+                                    }
                                 }),
                             ),
                             "order.cancel" => {
@@ -1538,6 +1888,144 @@ mod tests {
                                     "isBuyer": true, "isMaker": true, "isBestMatch": true
                                 }]),
                             ),
+                            "userDataStream.subscribe.signature" => {
+                                if !signed {
+                                    rejection(&id, 400, -1102, "signature missing")
+                                } else {
+                                    counters
+                                        .subscriptions
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    let ack = reply(&id, json!({ "subscriptionId": 3 }));
+                                    ws.send(Message::Text(ack.into())).await.unwrap();
+                                    json!({
+                                        "subscriptionId": 3,
+                                        "event": { "e": "outboundAccountPosition", "E": 1, "u": 1, "B": [] }
+                                    })
+                                    .to_string()
+                                }
+                            }
+                            "ticker.price" => match params["symbol"].as_str() {
+                                Some(symbol) => reply(
+                                    &id,
+                                    json!({ "symbol": symbol, "price": "100.50" }),
+                                ),
+                                None => reply(
+                                    &id,
+                                    json!([
+                                        { "symbol": "BTCUSDT", "price": "100.50" },
+                                        { "symbol": "ETHUSDT", "price": "10.25" }
+                                    ]),
+                                ),
+                            },
+                            "ticker.book" => {
+                                let quote = |symbol: &str| {
+                                    json!({
+                                        "symbol": symbol, "bidPrice": "100.40", "bidQty": "2.5",
+                                        "askPrice": "100.60", "askQty": "1.5"
+                                    })
+                                };
+                                match params["symbol"].as_str() {
+                                    Some(symbol) => reply(&id, quote(symbol)),
+                                    None => reply(
+                                        &id,
+                                        json!([quote("BTCUSDT"), quote("ETHUSDT")]),
+                                    ),
+                                }
+                            }
+                            "allOrders" => {
+                                let first = params["orderId"].as_u64().unwrap_or(1);
+                                let mut filled =
+                                    report(&params, first, "FILLED", "1.000");
+                                filled["cummulativeQuoteQty"] = json!("100.00000000");
+                                reply(
+                                    &id,
+                                    json!([
+                                        filled,
+                                        report(
+                                            &params,
+                                            first + 1,
+                                            "CANCELED",
+                                            "0.00000000"
+                                        )
+                                    ]),
+                                )
+                            }
+                            "account.commission" => reply(
+                                &id,
+                                json!({
+                                    "symbol": params["symbol"],
+                                    "standardCommission": { "maker": "0.00100000", "taker": "0.00200000", "buyer": "0", "seller": "0" },
+                                    "taxCommission": { "maker": "0", "taker": "0", "buyer": "0", "seller": "0" },
+                                    "discount": { "enabledForAccount": true, "enabledForSymbol": true, "discountAsset": "BNB", "discount": "0.75000000" }
+                                }),
+                            ),
+                            "account.rateLimits.orders" => reply(
+                                &id,
+                                json!([
+                                    { "rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 50, "count": 12 },
+                                    { "rateLimitType": "ORDERS", "interval": "DAY", "intervalNum": 1, "limit": 160000, "count": 4043 }
+                                ]),
+                            ),
+                            "orderList.place.oco"
+                            | "orderList.place.oto"
+                            | "orderList.place.otoco" => {
+                                if logged_on && params.get("signature").is_some() {
+                                    rejection(&id, 400, -1104, "signature after logon")
+                                } else if !logged_on && !signed {
+                                    rejection(&id, 400, -1002, "unauthorized")
+                                } else {
+                                    reply(&id, listed(&method, &params))
+                                }
+                            }
+                            "orderList.cancel" => {
+                                let mut done = listed("orderList.place.oco", &params);
+                                done["listStatusType"] = json!("ALL_DONE");
+                                done["listOrderStatus"] = json!("ALL_DONE");
+                                for canceled in
+                                    done["orderReports"].as_array_mut().unwrap()
+                                {
+                                    canceled["status"] = json!("CANCELED");
+                                }
+                                if let Some(by_id) = params.get("orderListId") {
+                                    done["orderListId"] = by_id.clone();
+                                }
+                                reply(&id, done)
+                            }
+                            "orderList.status" => {
+                                let mut found = listed("orderList.place.oco", &params);
+                                found.as_object_mut().unwrap().remove("orderReports");
+                                if let Some(name) = params.get("origClientOrderId") {
+                                    found["listClientOrderId"] = name.clone();
+                                }
+                                reply(&id, found)
+                            }
+                            "openOrderLists.status" => {
+                                let mut open = listed("orderList.place.oto", &params);
+                                open.as_object_mut().unwrap().remove("orderReports");
+                                reply(&id, json!([open]))
+                            }
+                            "allOrderLists" => {
+                                let mut first = listed("orderList.place.oco", &params);
+                                first.as_object_mut().unwrap().remove("orderReports");
+                                if let Some(from) = params.get("fromId") {
+                                    first["orderListId"] = from.clone();
+                                }
+                                let mut second = first.clone();
+                                second["listOrderStatus"] = json!("ALL_DONE");
+                                second["listStatusType"] = json!("ALL_DONE");
+                                reply(&id, json!([first, second]))
+                            }
+                            "sor.order.test" => reply(&id, json!({})),
+                            "sor.order.place" => {
+                                let mut routed = report(&params, 31, "FILLED", "1.000");
+                                routed["workingFloor"] = json!("SOR");
+                                routed["usedSor"] = json!(true);
+                                routed["fills"] = json!([{
+                                    "matchType": "ONE_PARTY_TRADE_REPORT", "price": "100.00", "qty": "1.000",
+                                    "commission": "0.00000000", "commissionAsset": "BTC", "tradeId": -1, "allocId": 4
+                                }]);
+                                reply(&id, json!([routed]))
+                            }
                             _ => rejection(&id, 400, -1100, "unknown method"),
                         };
                         if ws.send(Message::Text(out.into())).await.is_err() {
@@ -2488,6 +2976,340 @@ mod tests {
             matches!(outcome.new_order, HalfOutcome::Failure(ref e) if e.status == 409 && e.code == Some(-1013))
         );
         assert!(!outcome.both_succeeded());
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn symbol_rules_prices_and_account_queries_round_trip() {
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+
+        let rules = session.symbol_info("BTCUSDT").await.unwrap();
+        assert_eq!(rules.base_asset, "BTC");
+        assert_eq!(rules.quote_asset, "USDT");
+        assert!(rules.is_trading() && rules.amend_allowed && rules.oco_allowed);
+        assert_eq!(rules.filters.max_num_orders, Some(200));
+        let tick = rules.filters.price.as_ref().unwrap();
+        assert_eq!(
+            tick.floor("100.456".parse().unwrap()),
+            Some("100.45".parse().unwrap())
+        );
+        assert!(!session.budget().is_empty());
+        let both = session.symbols_info(&["BTCUSDT", "ETHUSDT"]).await.unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[1].symbol, "ETHUSDT");
+
+        let price = session.price("BTCUSDT").await.unwrap();
+        assert_eq!(price.price, "100.5".parse::<Decimal>().unwrap());
+        assert_eq!(session.prices(&[]).await.unwrap().len(), 2);
+        let book = session.book_ticker("BTCUSDT").await.unwrap();
+        assert_eq!(book.mid(), "100.5".parse::<Decimal>().unwrap());
+        assert_eq!(book.spread(), "0.2".parse::<Decimal>().unwrap());
+        assert_eq!(
+            session.book_tickers(&["BTCUSDT", "ETHUSDT"]).await.unwrap()[1].symbol,
+            "ETHUSDT"
+        );
+
+        session.logon().await.unwrap();
+        let history = session
+            .all_orders(
+                "BTCUSDT",
+                &HistoryQuery {
+                    from_id: Some(40),
+                    limit: Some(2),
+                    ..HistoryQuery::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].order_id, 40);
+        assert_eq!(history[1].order_id, 41);
+        assert_eq!(
+            history[0].cummulative_quote_qty,
+            "100".parse::<Decimal>().unwrap()
+        );
+
+        let rates = session.commission("BTCUSDT").await.unwrap();
+        assert_eq!(rates.standard.taker, "0.002".parse::<Decimal>().unwrap());
+        assert!(rates.special.is_none() && rates.tax.is_some());
+        assert_eq!(
+            rates.discount.unwrap().discount_asset.as_deref(),
+            Some("BNB")
+        );
+
+        let counts = session.unfilled_order_count().await.unwrap();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts[0].count, 12);
+        let daily = session.budget().into_iter().find(|window| {
+            window.key.kind == crate::framework::private::budget::LimitKind::Orders
+                && window.key.interval == crate::framework::private::budget::Interval::Day
+        });
+        assert_eq!(daily.unwrap().used, 4043);
+
+        let swept = session.close_all_symbols().await.unwrap();
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].0, "BTCUSDT");
+        assert_eq!(swept[0].1.attempts, CLOSE_ALL_ATTEMPTS);
+        assert!(!swept[0].1.is_clean());
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn order_lists_round_trip_through_the_venue_api() {
+        use crate::framework::private::lists::{ListOrderStatus, ListStatusType};
+        use crate::framework::private::own::OwnOrders;
+        use crate::framework::private::request::{
+            OrderKind, ResponseType, Side, TimeInForce,
+        };
+        use crate::framework::private::status::{OwnOrder, OwnOrderState};
+
+        let dec = |text: &str| text.parse::<Decimal>().unwrap();
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+
+        let mut stop = NewOrder::new(
+            "BTCUSDT",
+            Side::Sell,
+            OrderKind::StopLossLimit {
+                price: dec("90"),
+                stop_price: Some(dec("91")),
+                time_in_force: TimeInForce::Gtc,
+            },
+        );
+        stop.quantity = Some(dec("1"));
+        let stop = stop.with_client_order_id("below-1");
+        let take = NewOrder::limit_maker("BTCUSDT", Side::Sell, dec("1"), dec("110"))
+            .with_client_order_id("above-1");
+
+        let nameless = NewOrderList::oco(take.clone(), stop.clone());
+        assert_eq!(
+            session
+                .place_order_list(&nameless, None, None)
+                .await
+                .unwrap_err(),
+            OrderFailure::Request(RequestError::MissingClientOrderId)
+        );
+
+        let oco = nameless.with_list_client_order_id("list-1");
+        let mut own = OwnOrders::new();
+        for order in oco.orders() {
+            let id = order.require_client_order_id().unwrap();
+            let mut tracked = OwnOrder::intended(order.clone(), id);
+            tracked.mark_sent();
+            own.insert(tracked);
+        }
+        let placed = session.place_order_list(&oco, None, None).await.unwrap();
+        assert_eq!(placed.order_list_id, 77);
+        assert_eq!(placed.contingency_type, "OCO");
+        assert_eq!(placed.list_client_order_id, "list-1");
+        assert_eq!(placed.list_status_type, ListStatusType::ExecStarted);
+        assert_eq!(placed.orders[0].client_order_id, "above-1");
+        assert_eq!(placed.orders[1].client_order_id, "below-1");
+        assert_eq!(own.apply_list(&placed), 2);
+        assert_eq!(own.get("above-1").unwrap().state, OwnOrderState::Resting);
+        assert_eq!(own.get("below-1").unwrap().order_id, Some(101));
+
+        let filters = session.symbol_info("BTCUSDT").await.unwrap().filters;
+        let mut off_tick = take.clone();
+        off_tick.kind = OrderKind::LimitMaker {
+            price: dec("110.005"),
+        };
+        let refused = session
+            .place_order_list(
+                &NewOrderList::oco(off_tick, stop.clone()).with_list_client_order_id("l"),
+                Some(&filters),
+                Some(dec("100")),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            OrderFailure::Request(RequestError::Filter(_))
+        ));
+
+        let working =
+            NewOrder::limit("BTCUSDT", Side::Buy, dec("1"), dec("95"), TimeInForce::Gtc)
+                .with_client_order_id("work-1");
+        let mut oto = NewOrderList::oto(working.clone(), stop.clone())
+            .with_list_client_order_id("list-2");
+        oto.response_type = Some(ResponseType::Ack);
+        let acked = session
+            .place_order_list(&oto, Some(&filters), Some(dec("100")))
+            .await
+            .unwrap();
+        assert_eq!(acked.contingency_type, "OTO");
+        assert!(
+            acked
+                .order_reports
+                .iter()
+                .all(|answer| answer.report().is_none())
+        );
+        assert_eq!(acked.order_reports[1].client_order_id(), "below-1");
+
+        let otoco = NewOrderList::otoco(working, take.clone(), stop.clone())
+            .with_list_client_order_id("list-3");
+        let three = session.place_order_list(&otoco, None, None).await.unwrap();
+        assert_eq!(three.orders.len(), 3);
+        assert_eq!(
+            three.order_reports[2].report().unwrap().status,
+            crate::framework::private::request::OrderStatus::PendingNew
+        );
+
+        let canceled = session
+            .cancel_order_list("BTCUSDT", &OrderListRef::Id(77), Some("cancel-1"))
+            .await
+            .unwrap();
+        assert!(canceled.is_done());
+        assert_eq!(canceled.list_order_status, ListOrderStatus::AllDone);
+
+        let status = session
+            .order_list_status(&OrderListRef::ClientId("list-1".into()))
+            .await
+            .unwrap();
+        assert_eq!(status.list_client_order_id, "list-1");
+        assert!(status.order_reports.is_empty());
+
+        assert_eq!(session.open_order_lists().await.unwrap().len(), 1);
+        let history = session
+            .all_order_lists(&HistoryQuery {
+                from_id: Some(60),
+                ..HistoryQuery::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].order_list_id, 60);
+        assert!(history[1].is_done());
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn sor_orders_round_trip_through_the_venue_api() {
+        use crate::framework::private::request::{Side, TimeInForce};
+
+        let dec = |text: &str| text.parse::<Decimal>().unwrap();
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+
+        let order =
+            NewOrder::limit("BTCUSDT", Side::Buy, dec("1"), dec("100"), TimeInForce::Gtc);
+        assert_eq!(
+            session
+                .place_sor_order(&order, None, None)
+                .await
+                .unwrap_err(),
+            OrderFailure::Request(RequestError::MissingClientOrderId)
+        );
+        assert_eq!(session.test_sor_order(&order).await.unwrap(), json!({}));
+        let named = order.with_client_order_id("sor-1");
+        let routed = session.place_sor_order(&named, None, None).await.unwrap();
+        assert!(routed.used_sor);
+        assert_eq!(routed.order.client_order_id(), "sor-1");
+        assert_eq!(routed.fills[0].alloc_id, Some(4));
+        assert_eq!(routed.fills[0].trade_id, None);
+
+        let maker = NewOrder::limit_maker("BTCUSDT", Side::Buy, dec("1"), dec("100"))
+            .with_client_order_id("sor-2");
+        assert_eq!(
+            session
+                .place_sor_order(&maker, None, None)
+                .await
+                .unwrap_err(),
+            OrderFailure::Request(RequestError::SorKind)
+        );
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn an_hmac_key_subscribes_by_signature_and_keeps_signing() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let material = KeyMaterial {
+            api_key: ApiKey::new("test-key".into()),
+            signer: Signer::Hmac(HmacSigner::new(b"secret".to_vec())),
+        };
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, mut events) = ApiSession::connect(config, material);
+
+        let id = session
+            .subscribe_events_signed(Some(json!({ "e": ["executionReport"] })))
+            .await
+            .unwrap();
+        assert_eq!(id, 3);
+        assert_eq!(session.state(), SessionState::Subscribed);
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.subscription_id, Some(3));
+
+        let signed = session
+            .call("order.place", order_params("BTCUSDT"), Security::Signed)
+            .await
+            .unwrap();
+        assert_eq!(signed["status"], "NEW");
+
+        session.unsubscribe_events(None).await.unwrap();
+        assert_eq!(session.state(), SessionState::Connected);
+        assert_eq!(counters.subscriptions.load(Ordering::Relaxed), 1);
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_signature_subscription_outlives_logout_and_is_restored() {
+        let (endpoint, counters) = mock_ws_api_counted().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, mut events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+        assert_eq!(session.state(), SessionState::LoggedOn);
+
+        session.subscribe_events_signed(None).await.unwrap();
+        assert_eq!(session.state(), SessionState::Subscribed);
+        let _ = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap();
+
+        session.logout().await.unwrap();
+        assert_eq!(session.state(), SessionState::Subscribed);
+        let signed = session
+            .call("order.place", order_params("BTCUSDT"), Security::Signed)
+            .await
+            .unwrap();
+        assert_eq!(signed["status"], "NEW");
+
+        session
+            .call("terminate.me", Map::new(), Security::Public)
+            .await
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                counters.subscriptions.load(Ordering::Relaxed) == 2
+                    && session.state() == SessionState::Subscribed
+            })
+            .await
+        );
+
+        let _ = session
+            .call("disconnect.me", Map::new(), Security::Public)
+            .await;
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                counters.subscriptions.load(Ordering::Relaxed) == 3
+                    && session.state() == SessionState::Subscribed
+            })
+            .await
+        );
+        assert_eq!(counters.logons.load(Ordering::Relaxed), 1);
         session.drain().await;
     }
 }
