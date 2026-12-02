@@ -10,6 +10,7 @@ use aetelier_connect::framework::private::binance_usdm::events::{
 use aetelier_connect::framework::private::binance_usdm::order::{
     AlgoKind, AlgoOrder, AlgoRef, AlgoSize, AlgoStatus, FuturesOrder, ModifyOrder,
 };
+use aetelier_connect::framework::private::binance_usdm::own_order::FuturesOwnOrder;
 use aetelier_connect::framework::private::binance_usdm::state::FuturesAccountState;
 use aetelier_connect::framework::private::binance_usdm::stream::{
     StreamState, TESTNET_STREAM_BASE,
@@ -135,6 +136,13 @@ fn left<T>(outcome: &Result<Vec<T>, OrderFailure>) -> String {
 struct Feed {
     events: mpsc::Receiver<FuturesEvent>,
     account: FuturesAccountState,
+    own: Option<FuturesOwnOrder>,
+}
+
+fn own_text(feed: &Feed) -> String {
+    feed.own
+        .as_ref()
+        .map_or("not tracked".to_string(), |own| format!("{:?}", own.state))
 }
 
 async fn wait_for_event(
@@ -150,6 +158,9 @@ async fn wait_for_event(
             Err(_) => return Err(format!("no {what} within {EVENT_WAIT:?}")),
         };
         feed.account.apply_event(&event);
+        if let Some(own) = feed.own.as_mut() {
+            own.apply_event(&event);
+        }
         if wanted(&event) {
             return Ok(event);
         }
@@ -496,6 +507,7 @@ async fn main() {
     let mut feed = Feed {
         events,
         account: FuturesAccountState::default(),
+        own: None,
     };
     let mut stream_states = stream.state_changes();
     let live = tokio::time::timeout(
@@ -581,13 +593,20 @@ async fn main() {
         std::process::exit(1);
     }
 
+    let mut own = FuturesOwnOrder::intended(order.clone(), order_id.clone());
+    own.mark_sent();
     match client.place_order(&order, Some(filters), Some(mark)).await {
         Ok(placed) => {
+            own.apply_report(&placed);
+            feed.own = Some(own);
             step(
                 "order.place",
                 Ok(format!(
-                    "orderId {} status {:?} timeInForce {:?}",
-                    placed.order_id, placed.status, placed.time_in_force
+                    "orderId {} status {:?} timeInForce {:?}, own order {}",
+                    placed.order_id,
+                    placed.status,
+                    placed.time_in_force,
+                    own_text(&feed)
                 )),
             );
             let by = OrderRef::Id(placed.order_id);
@@ -660,11 +679,15 @@ async fn main() {
             );
             all_ok &= step(
                 "order.cancel",
-                client
-                    .cancel_order(symbol, &by)
-                    .await
-                    .map(|canceled| format!("status {:?}", canceled.status))
-                    .map_err(|e| e.to_string()),
+                match client.cancel_order(symbol, &by).await {
+                    Ok(canceled) => {
+                        if let Some(own) = feed.own.as_mut() {
+                            own.apply_report(&canceled);
+                        }
+                        Ok(format!("status {:?}", canceled.status))
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
             );
             if live {
                 all_ok &= step(
@@ -673,6 +696,19 @@ async fn main() {
                         .await,
                 );
             }
+            all_ok &= step(
+                "own order",
+                match feed.own.as_ref() {
+                    Some(own) if own.is_terminal() => Ok(format!(
+                        "{:?} status {:?} price {} filled {}",
+                        own.state,
+                        own.status,
+                        text(own.price),
+                        decimal_text(own.filled_qty)
+                    )),
+                    _ => Err(own_text(&feed)),
+                },
+            );
         }
         Err(e) => {
             all_ok = false;
