@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 
 use super::api::RateLimit;
+use crate::framework::venue_http::penalty_gate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LimitKind {
@@ -145,6 +146,28 @@ pub enum Admission {
     Wait(Duration),
 }
 
+pub async fn admit_within(
+    venue: &str,
+    bound: Duration,
+    mut admit: impl FnMut() -> Admission,
+) -> Result<(), Duration> {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let wait = match penalty_gate(venue).remaining() {
+            Some(wait) => wait,
+            None => match admit() {
+                Admission::Now => return Ok(()),
+                Admission::Wait(wait) => wait,
+            },
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if wait > left {
+            return Err(wait);
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowUsage {
     pub key: WindowKey,
@@ -181,6 +204,19 @@ impl RequestBudget {
                 .or_insert_with(|| Window::new(key, limit.limit));
             window.limit = limit.limit;
             window.venue_count = limit.count;
+            window.venue_window_start = Some(key.window_start(now_ms));
+            window.local_count = 0;
+            window.local_window_start = Some(key.window_start(now_ms));
+        }
+    }
+
+    pub fn observe_counts(&mut self, counts: &[(WindowKey, u64)], now_ms: u64) {
+        for (key, count) in counts {
+            let window = self
+                .windows
+                .entry(*key)
+                .or_insert_with(|| Window::new(*key, 0));
+            window.venue_count = *count;
             window.venue_window_start = Some(key.window_start(now_ms));
             window.local_count = 0;
             window.local_window_start = Some(key.window_start(now_ms));
@@ -271,6 +307,28 @@ pub fn method_cost(method: &str, params: &Map<String, Value>) -> Cost {
         | "userDataStream.subscribe.signature"
         | "userDataStream.unsubscribe" => Cost::new(2, 0),
         "time" | "ping" => Cost::new(1, 0),
+        _ => Cost::new(1, 0),
+    }
+}
+
+pub fn futures_method_cost(method: &str, params: &Map<String, Value>) -> Cost {
+    let has = |key: &str| params.get(key).is_some();
+    match method {
+        "order.place" | "order.modify" | "algoOrder.place" => Cost::new(0, 1),
+        "order.cancel" | "order.status" | "algoOrder.cancel" => Cost::new(1, 0),
+        "account.status"
+        | "v2/account.status"
+        | "account.balance"
+        | "v2/account.balance"
+        | "account.position"
+        | "v2/account.position" => Cost::new(5, 0),
+        "userDataStream.start" | "userDataStream.ping" | "userDataStream.stop" => {
+            Cost::new(1, 0)
+        }
+        "session.logon" | "session.status" | "session.logout" => Cost::new(2, 0),
+        "ticker.price" => Cost::new(if has("symbol") { 1 } else { 2 }, 0),
+        "ticker.book" => Cost::new(if has("symbol") { 2 } else { 5 }, 0),
+        "depth" => Cost::new(20, 0),
         _ => Cost::new(1, 0),
     }
 }
@@ -435,5 +493,103 @@ mod tests {
         assert_eq!(method_cost("openOrderLists.status", &none), Cost::new(6, 0));
         assert_eq!(method_cost("allOrderLists", &none), Cost::new(20, 0));
         assert_eq!(method_cost("sor.order.place", &none), Cost::new(1, 1));
+    }
+
+    #[test]
+    fn header_counts_keep_the_declared_limit_and_open_unknown_windows() {
+        let mut budget = RequestBudget::default();
+        budget.declare(&[limit("REQUEST_WEIGHT", "MINUTE", 1, 2400, 0)]);
+        let weight = WindowKey {
+            kind: LimitKind::RequestWeight,
+            interval: Interval::Minute,
+            interval_num: 1,
+        };
+        let orders = WindowKey {
+            kind: LimitKind::Orders,
+            interval: Interval::Second,
+            interval_num: 10,
+        };
+        budget.charge(&Cost::new(7, 0), T0);
+        budget.observe_counts(&[(weight, 2399), (orders, 4)], T0);
+        let usage = budget.snapshot(T0);
+        assert_eq!(usage.len(), 2);
+        let by_key = |key: WindowKey| usage.iter().find(|u| u.key == key).unwrap();
+        assert_eq!(by_key(weight).limit, 2400);
+        assert_eq!(by_key(weight).used, 2399);
+        assert_eq!(by_key(orders).limit, 0);
+        assert_eq!(by_key(orders).used, 4);
+        assert!(matches!(
+            budget.admit(&Cost::new(2, 0), T0),
+            Admission::Wait(_)
+        ));
+        assert_eq!(budget.admit(&Cost::new(1, 5), T0), Admission::Now);
+    }
+
+    #[test]
+    fn the_futures_table_prices_orders_by_count_and_reads_by_weight() {
+        let none = Map::new();
+        let mut one = Map::new();
+        one.insert("symbol".into(), serde_json::json!("BTCUSDT"));
+        assert_eq!(futures_method_cost("order.place", &none), Cost::new(0, 1));
+        assert_eq!(futures_method_cost("order.modify", &none), Cost::new(0, 1));
+        assert_eq!(
+            futures_method_cost("algoOrder.place", &none),
+            Cost::new(0, 1)
+        );
+        assert_eq!(futures_method_cost("order.cancel", &none), Cost::new(1, 0));
+        assert_eq!(futures_method_cost("order.status", &none), Cost::new(1, 0));
+        assert_eq!(
+            futures_method_cost("v2/account.position", &none),
+            Cost::new(5, 0)
+        );
+        assert_eq!(
+            futures_method_cost("userDataStream.start", &none),
+            Cost::new(1, 0)
+        );
+        assert_eq!(
+            futures_method_cost("session.status", &none),
+            Cost::new(2, 0)
+        );
+        assert_eq!(futures_method_cost("ticker.price", &one), Cost::new(1, 0));
+        assert_eq!(futures_method_cost("ticker.price", &none), Cost::new(2, 0));
+        assert_eq!(futures_method_cost("ticker.book", &one), Cost::new(2, 0));
+        assert_eq!(futures_method_cost("ticker.book", &none), Cost::new(5, 0));
+    }
+
+    #[tokio::test]
+    async fn admission_waits_inside_the_bound_and_refuses_beyond_it() {
+        let mut calls = 0;
+        let outcome = admit_within("budget_test_now", Duration::from_millis(50), || {
+            calls += 1;
+            Admission::Now
+        })
+        .await;
+        assert_eq!((outcome, calls), (Ok(()), 1));
+
+        let mut asked = 0;
+        let outcome =
+            admit_within("budget_test_short", Duration::from_millis(500), || {
+                asked += 1;
+                if asked == 1 {
+                    Admission::Wait(Duration::from_millis(10))
+                } else {
+                    Admission::Now
+                }
+            })
+            .await;
+        assert_eq!((outcome, asked), (Ok(()), 2));
+
+        let outcome = admit_within("budget_test_long", Duration::from_millis(20), || {
+            Admission::Wait(Duration::from_secs(60))
+        })
+        .await;
+        assert_eq!(outcome, Err(Duration::from_secs(60)));
+
+        penalty_gate("budget_test_gate").penalize(Duration::from_secs(30));
+        let refused = admit_within("budget_test_gate", Duration::from_millis(20), || {
+            Admission::Now
+        })
+        .await;
+        assert!(refused.unwrap_err() > Duration::from_secs(29));
     }
 }

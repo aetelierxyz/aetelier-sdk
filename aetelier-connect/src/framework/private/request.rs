@@ -207,6 +207,10 @@ pub enum RequestError {
     SorKind,
     ListKind(&'static str),
     ListMismatch(&'static str),
+    MissingGoodTillDate,
+    GoodTillDateNotAllowed,
+    ClosePositionConflict,
+    TimeInForceNotAllowed,
     Filter(FilterViolation),
 }
 
@@ -241,6 +245,18 @@ impl fmt::Display for RequestError {
             }
             Self::ListMismatch(what) => {
                 write!(f, "the orders of the list differ in {what}")
+            }
+            Self::MissingGoodTillDate => {
+                f.write_str("a good-till-date order needs its date")
+            }
+            Self::GoodTillDateNotAllowed => {
+                f.write_str("a date belongs to a good-till-date order only")
+            }
+            Self::ClosePositionConflict => f.write_str(
+                "close-position goes with a stop-market or take-profit-market order, without a quantity or reduce-only",
+            ),
+            Self::TimeInForceNotAllowed => {
+                f.write_str("the order kind does not take this time in force")
             }
             Self::Filter(v) => write!(f, "filter: {v}"),
         }
@@ -323,10 +339,6 @@ impl NewOrder {
     }
 
     pub fn validate(&self) -> Result<(), RequestError> {
-        self.validate_leg(false)
-    }
-
-    pub(super) fn validate_leg(&self, in_list: bool) -> Result<(), RequestError> {
         match (&self.kind, self.quantity) {
             (OrderKind::MarketQuote { .. }, Some(_)) => {
                 return Err(RequestError::QuantityNotAllowed);
@@ -335,10 +347,10 @@ impl NewOrder {
             (_, None) => return Err(RequestError::MissingQuantity),
             (_, Some(_)) => {}
         }
-        let maker_in_list = in_list && matches!(self.kind, OrderKind::LimitMaker { .. });
+        let maker = matches!(self.kind, OrderKind::LimitMaker { .. });
         if self.iceberg_qty.is_some()
             && self.kind.time_in_force() != Some(TimeInForce::Gtc)
-            && !maker_in_list
+            && !maker
         {
             return Err(RequestError::IcebergNeedsGtc);
         }
@@ -429,7 +441,7 @@ pub struct RangeStep {
 }
 
 impl RangeStep {
-    fn check(&self, value: Decimal) -> Result<(), String> {
+    pub fn check(&self, value: Decimal) -> Result<(), String> {
         if value < self.min {
             return Err(format!(
                 "{} below the minimum {}",
@@ -453,40 +465,6 @@ impl RangeStep {
             ));
         }
         Ok(())
-    }
-
-    pub fn floor(&self, value: Decimal) -> Option<Decimal> {
-        if value < self.min {
-            return None;
-        }
-        let capped = if self.max > Decimal::ZERO {
-            value.min(self.max)
-        } else {
-            value
-        };
-        if self.step > Decimal::ZERO {
-            Some(capped - (capped - self.min) % self.step)
-        } else {
-            Some(capped)
-        }
-    }
-
-    pub fn ceil(&self, value: Decimal) -> Option<Decimal> {
-        let raised = value.max(self.min);
-        let stepped = if self.step > Decimal::ZERO {
-            let over = (raised - self.min) % self.step;
-            if over.is_zero() {
-                raised
-            } else {
-                raised - over + self.step
-            }
-        } else {
-            raised
-        };
-        if self.max > Decimal::ZERO && stepped > self.max {
-            return None;
-        }
-        Some(stepped)
     }
 }
 
@@ -1266,8 +1244,8 @@ pub struct TradeFill {
     pub price: Decimal,
     pub qty: Decimal,
     pub quote_qty: Decimal,
-    pub commission: Decimal,
-    pub commission_asset: String,
+    pub commission: Option<Decimal>,
+    pub commission_asset: Option<String>,
     pub time: u64,
     pub is_buyer: bool,
     pub is_maker: bool,
@@ -1283,9 +1261,9 @@ impl TradeFill {
                     order_id: required(integer(t, "orderId"), "orderId")?,
                     price: required(dec(t.get("price")), "price")?,
                     qty: required(dec(t.get("qty")), "qty")?,
-                    quote_qty: dec(t.get("quoteQty")).unwrap_or(Decimal::ZERO),
-                    commission: dec(t.get("commission")).unwrap_or(Decimal::ZERO),
-                    commission_asset: text(t, "commissionAsset").unwrap_or_default(),
+                    quote_qty: required(dec(t.get("quoteQty")), "quoteQty")?,
+                    commission: dec(t.get("commission")),
+                    commission_asset: text(t, "commissionAsset"),
                     time: required(integer(t, "time"), "time")?,
                     is_buyer: flag(t, "isBuyer"),
                     is_maker: flag(t, "isMaker"),
@@ -1429,9 +1407,19 @@ mod tests {
         stop.iceberg_qty = Some(d("1"));
         assert_eq!(stop.params().unwrap_err(), RequestError::IcebergNeedsGtc);
 
+        let mut market = NewOrder::market("BTCUSDT", Side::Buy, d("1"));
+        market.iceberg_qty = Some(d("0.5"));
+        assert_eq!(market.params().unwrap_err(), RequestError::IcebergNeedsGtc);
+    }
+
+    #[test]
+    fn a_limit_maker_order_carries_an_iceberg_without_a_time_in_force() {
         let mut maker = NewOrder::limit_maker("BTCUSDT", Side::Buy, d("1"), d("100"));
         maker.iceberg_qty = Some(d("0.5"));
-        assert_eq!(maker.params().unwrap_err(), RequestError::IcebergNeedsGtc);
+        let params = maker.params().unwrap();
+        assert_eq!(params["type"], "LIMIT_MAKER");
+        assert_eq!(params["icebergQty"], "0.5");
+        assert!(params.get("timeInForce").is_none());
     }
 
     fn filters() -> SymbolFilters {
@@ -1849,6 +1837,19 @@ mod tests {
         assert_eq!(trades[0].id, 28457);
         assert_eq!(trades[0].quote_qty, d("48.000012"));
         assert!(trades[0].is_buyer && !trades[0].is_maker);
+        assert!(trades[0].commission.is_some() && trades[0].commission_asset.is_some());
+
+        let bare = json!([
+            {"id": 1, "orderId": 2, "price": "4", "qty": "12", "quoteQty": "48", "time": 3}
+        ]);
+        let unpriced = TradeFill::parse_list(&bare).unwrap();
+        assert_eq!(
+            (unpriced[0].commission, unpriced[0].commission_asset.clone()),
+            (None, None)
+        );
+        let mut broken = bare.clone();
+        broken[0].as_object_mut().unwrap().remove("quoteQty");
+        assert_eq!(TradeFill::parse_list(&broken).unwrap_err().what, "quoteQty");
     }
 
     #[test]
@@ -2049,44 +2050,6 @@ mod tests {
             Err(FilterViolation::TrailingDelta(_))
         ));
         assert!(filters.check(&stop(Side::Sell, loss(), 30), None).is_ok());
-    }
-
-    #[test]
-    fn a_value_rounds_onto_the_step_inside_the_range() {
-        let tick = RangeStep {
-            min: d("0.01"),
-            max: d("1000"),
-            step: d("0.01"),
-        };
-        assert_eq!(tick.floor(d("123.456")), Some(d("123.45")));
-        assert_eq!(tick.ceil(d("123.451")), Some(d("123.46")));
-        assert_eq!(tick.floor(d("123.45")), Some(d("123.45")));
-        assert_eq!(tick.ceil(d("123.45")), Some(d("123.45")));
-        assert_eq!(tick.floor(d("0.001")), None);
-        assert_eq!(tick.ceil(d("0.001")), Some(d("0.01")));
-        assert_eq!(tick.floor(d("5000")), Some(d("1000")));
-        assert_eq!(tick.ceil(d("1000.001")), None);
-
-        let offset = RangeStep {
-            min: d("0.5"),
-            max: Decimal::ZERO,
-            step: d("0.2"),
-        };
-        assert_eq!(offset.floor(d("0.8")), Some(d("0.7")));
-        assert_eq!(offset.ceil(d("0.8")), Some(d("0.9")));
-        assert_eq!(offset.floor(d("100000.6")), Some(d("100000.5")));
-
-        let free = RangeStep {
-            min: Decimal::ZERO,
-            max: Decimal::ZERO,
-            step: Decimal::ZERO,
-        };
-        assert_eq!(free.floor(d("1.2345")), Some(d("1.2345")));
-        assert_eq!(free.ceil(d("1.2345")), Some(d("1.2345")));
-        for value in [d("0.01"), d("7.77"), d("999.99")] {
-            assert!(tick.check(tick.floor(value).unwrap()).is_ok());
-            assert!(tick.check(tick.ceil(value).unwrap()).is_ok());
-        }
     }
 
     #[test]
