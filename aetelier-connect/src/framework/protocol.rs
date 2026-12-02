@@ -254,6 +254,10 @@ pub trait ProtocolHooks: Send + Sync + 'static {
     /// Base WSS endpoint. May be overridden at runtime by [`prepare`](Self::prepare).
     fn endpoint(&self) -> String;
 
+    fn endpoint_label(&self, endpoint: &str) -> String {
+        endpoint.to_string()
+    }
+
     /// Frames to subscribe a SET of symbols on one socket. Returning a `Vec`
     /// lets venues that need one-frame-per-topic (HTX/Bitfinex) emit many.
     fn subscribe_frames(

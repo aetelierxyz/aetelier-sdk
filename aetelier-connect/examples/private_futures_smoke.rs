@@ -1,10 +1,17 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use aetelier_connect::framework::private::binance_usdm::client::{
     FuturesClient, FuturesConfig, TESTNET_REST_BASE, TESTNET_WS_ENDPOINT,
 };
+use aetelier_connect::framework::private::binance_usdm::events::{
+    FuturesEvent, FuturesExecutionType,
+};
 use aetelier_connect::framework::private::binance_usdm::order::{
-    AlgoKind, AlgoOrder, AlgoRef, AlgoSize, FuturesOrder, ModifyOrder,
+    AlgoKind, AlgoOrder, AlgoRef, AlgoSize, AlgoStatus, FuturesOrder, ModifyOrder,
+};
+use aetelier_connect::framework::private::binance_usdm::stream::{
+    StreamState, TESTNET_STREAM_BASE,
 };
 use aetelier_connect::framework::private::request::{
     HistoryQuery, OrderRef, Side, decimal_text,
@@ -12,17 +19,24 @@ use aetelier_connect::framework::private::request::{
 use aetelier_connect::framework::private::session::OrderFailure;
 use aetelier_connect::framework::private::sign::{KeyEnv, KeyKind, KeyMaterial};
 use rust_decimal::Decimal;
+use tokio::sync::mpsc;
 
 const DEFAULT_SYMBOL: &str = "BTCUSDT";
 const DEFAULT_API_KEY_ENV: &str = "BINANCE_FUTURES_TESTNET_API_KEY";
 const DEFAULT_ED25519_ENV: &str = "BINANCE_FUTURES_TESTNET_ED25519_KEY";
 const DEFAULT_HMAC_ENV: &str = "BINANCE_FUTURES_TESTNET_HMAC_SECRET";
 const COUNTDOWN_MS: u64 = 120_000;
-const TEST_HOSTS: [&str; 2] = ["testnet.binancefuture.com", "demo-fapi.binance.com"];
+const EVENT_WAIT: Duration = Duration::from_secs(10);
+const TEST_HOSTS: [&str; 3] = [
+    "testnet.binancefuture.com",
+    "demo-fapi.binance.com",
+    "demo-fstream.binance.com",
+];
 
 struct Args {
     ws_endpoint: String,
     rest_base: String,
+    stream_base: String,
     symbol: String,
     api_key_env: String,
     ed25519_env: String,
@@ -34,6 +48,7 @@ fn parse_args() -> Args {
     let mut parsed = Args {
         ws_endpoint: TESTNET_WS_ENDPOINT.to_string(),
         rest_base: TESTNET_REST_BASE.to_string(),
+        stream_base: TESTNET_STREAM_BASE.to_string(),
         symbol: DEFAULT_SYMBOL.to_string(),
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
         ed25519_env: DEFAULT_ED25519_ENV.to_string(),
@@ -44,6 +59,7 @@ fn parse_args() -> Args {
         match flag.as_str() {
             "--ws-endpoint" => parsed.ws_endpoint = value,
             "--rest-base" => parsed.rest_base = value,
+            "--stream-base" => parsed.stream_base = value,
             "--symbol" => parsed.symbol = value,
             "--api-key-env" => parsed.api_key_env = value,
             "--ed25519-key-env" => parsed.ed25519_env = value,
@@ -115,6 +131,68 @@ fn left<T>(outcome: &Result<Vec<T>, OrderFailure>) -> String {
     }
 }
 
+async fn wait_for_event(
+    events: &mut mpsc::Receiver<FuturesEvent>,
+    what: &str,
+    wanted: impl Fn(&FuturesEvent) -> bool,
+) -> Result<FuturesEvent, String> {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(event)) if wanted(&event) => return Ok(event),
+            Ok(Some(FuturesEvent::Unread { name, error })) => {
+                return Err(format!("{name} could not be read: {error}"));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("the event stream ended".to_string()),
+            Err(_) => return Err(format!("no {what} within {EVENT_WAIT:?}")),
+        }
+    }
+}
+
+async fn order_event(
+    events: &mut mpsc::Receiver<FuturesEvent>,
+    client_id: &str,
+    execution: FuturesExecutionType,
+) -> Result<String, String> {
+    let what = format!("ORDER_TRADE_UPDATE {execution:?}");
+    let found = wait_for_event(events, &what, |event| {
+        matches!(event, FuturesEvent::Order(update)
+            if update.client_order_id == client_id && update.execution_type == execution)
+    })
+    .await?;
+    match found {
+        FuturesEvent::Order(update) => Ok(format!(
+            "status {:?} price {} filled {}",
+            update.status,
+            decimal_text(update.price),
+            decimal_text(update.filled_qty)
+        )),
+        _ => Err("another event".to_string()),
+    }
+}
+
+async fn algo_event(
+    events: &mut mpsc::Receiver<FuturesEvent>,
+    client_id: &str,
+    status: AlgoStatus,
+) -> Result<String, String> {
+    let what = format!("ALGO_UPDATE {status:?}");
+    let found = wait_for_event(events, &what, |event| {
+        matches!(event, FuturesEvent::Algo(update)
+            if update.client_algo_id == client_id && update.status == status)
+    })
+    .await?;
+    match found {
+        FuturesEvent::Algo(update) => Ok(format!(
+            "status {:?} trigger {}",
+            update.status,
+            text(update.trigger_price)
+        )),
+        _ => Err("another event".to_string()),
+    }
+}
+
 fn floor_to(value: Decimal, step: Decimal) -> Decimal {
     if step.is_zero() {
         return value;
@@ -132,7 +210,7 @@ fn ceil_to(value: Decimal, step: Decimal) -> Decimal {
 #[tokio::main]
 async fn main() {
     let args = parse_args();
-    for endpoint in [&args.ws_endpoint, &args.rest_base] {
+    for endpoint in [&args.ws_endpoint, &args.rest_base, &args.stream_base] {
         if !is_test_host(endpoint) {
             println!(
                 "FAIL  endpoint: {} is not a known test host and this run places orders",
@@ -155,10 +233,14 @@ async fn main() {
     };
     let key_kind = material.signer.kind();
     println!(
-        "smoke {} {} {} key kind {key_kind:?}",
-        args.ws_endpoint, args.rest_base, args.symbol
+        "smoke {} {} {} {} key kind {key_kind:?}",
+        args.ws_endpoint, args.rest_base, args.stream_base, args.symbol
     );
-    let config = FuturesConfig::new(args.ws_endpoint.clone(), args.rest_base.clone());
+    let config = FuturesConfig::new(
+        args.ws_endpoint.clone(),
+        args.rest_base.clone(),
+        args.stream_base.clone(),
+    );
     let client = match FuturesClient::connect(config, material) {
         Ok(client) => client,
         Err(why) => {
@@ -348,6 +430,26 @@ async fn main() {
             .map_err(|e| e.to_string()),
     );
 
+    let (stream, mut events) = client.subscribe_events();
+    let mut stream_states = stream.state_changes();
+    let live = tokio::time::timeout(
+        EVENT_WAIT,
+        stream_states.wait_for(|state| *state == StreamState::Live),
+    )
+    .await
+    .is_ok_and(|reached| reached.is_ok());
+    all_ok &= step(
+        "event stream",
+        if live {
+            Ok("Live".to_string())
+        } else {
+            Err(format!(
+                "not Live within {EVENT_WAIT:?}, state {:?}",
+                stream.state()
+            ))
+        },
+    );
+
     let filters = &rules.filters;
     let below = mark * Decimal::from_str("0.9").unwrap();
     let price = filters
@@ -405,6 +507,12 @@ async fn main() {
                 )),
             );
             let by = OrderRef::Id(placed.order_id);
+            if live {
+                all_ok &= step(
+                    "ORDER_TRADE_UPDATE NEW",
+                    order_event(&mut events, &order_id, FuturesExecutionType::New).await,
+                );
+            }
             all_ok &= step(
                 "order.status",
                 client
@@ -445,6 +553,13 @@ async fn main() {
                     })
                     .map_err(|e| e.to_string()),
             );
+            if live {
+                all_ok &= step(
+                    "ORDER_TRADE_UPDATE AMENDMENT",
+                    order_event(&mut events, &order_id, FuturesExecutionType::Amendment)
+                        .await,
+                );
+            }
             all_ok &= step(
                 "GET openOrders",
                 client
@@ -467,6 +582,13 @@ async fn main() {
                     .map(|canceled| format!("status {:?}", canceled.status))
                     .map_err(|e| e.to_string()),
             );
+            if live {
+                all_ok &= step(
+                    "ORDER_TRADE_UPDATE CANCELED",
+                    order_event(&mut events, &order_id, FuturesExecutionType::Canceled)
+                        .await,
+                );
+            }
         }
         Err(e) => {
             all_ok = false;
@@ -503,6 +625,12 @@ async fn main() {
                     placed.algo_id, placed.status
                 )),
             );
+            if live {
+                note(
+                    "ALGO_UPDATE NEW",
+                    algo_event(&mut events, &stop_id, AlgoStatus::New).await,
+                );
+            }
             note(
                 "GET openAlgoOrders",
                 client
@@ -519,6 +647,12 @@ async fn main() {
                     .map(|gone| format!("code {:?} msg {:?}", gone.code, gone.msg))
                     .map_err(|e| e.to_string()),
             );
+            if live {
+                note(
+                    "ALGO_UPDATE CANCELED",
+                    algo_event(&mut events, &stop_id, AlgoStatus::Canceled).await,
+                );
+            }
         }
         Err(e) => note("algoOrder.place", Err(e.to_string())),
     }
@@ -554,6 +688,9 @@ async fn main() {
             .map(|trades| format!("{} trades", trades.len()))
             .map_err(|e| e.to_string()),
     );
+    let losses = stream.losses();
+    stream.stop().await;
+    println!("ok    event stream stop: {losses} losses of coverage during the run");
     note(
         "userDataStream.start",
         client

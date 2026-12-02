@@ -97,7 +97,7 @@ confirming read. Client order ids, rounding onto the step and collections of own
 orders are the caller's: the client refuses an order without a client id and mints none.
 
 Binance USDⓈ-M futures: `framework::private::binance_usdm` (`client`, `order`, `account`,
-`symbol`) over `framework::private::rest::SignedRest` and the same session type.
+`symbol`, `events`, `stream`) over `framework::private::rest::SignedRest` and the same session type.
 `FuturesClient::connect(FuturesConfig::production() or testnet(), KeyMaterial)`;
 orders (`FuturesOrder`: LIMIT, MARKET, GTX post-only, reduce-only), `modify_order`,
 `cancel_order`, `order_status`, `open_orders`, `cancel_all`, `close_all_orders` (both
@@ -107,8 +107,15 @@ orders (`AlgoOrder`), `countdown_cancel`, `account`, `balances`, `positions`,
 `symbol_config`, `mark_price`, `symbol`. An order or a conditional order without a
 client id is refused. The client reads account-wide settings and has no call that
 writes them. Hedge Mode parameters (`position_side`, `reduce_only`) are passed
-through, unchecked and unmeasured. The client opens no account-event stream: only
-the listen-key calls exist. The session is not handed out: `state`, `state_changes`,
+through, unchecked and unmeasured. `subscribe_events` returns an `EventStream` and a
+receiver of `FuturesEvent` (order and Trade updates, the lite Trade event, balance and
+position updates, configuration updates, conditional-order updates, margin call, key
+expiry; any other name as `Other`, an unreadable event as `Unread`). The SDK obtains
+the listen key, keeps it alive on a timer, replaces it after -1125 or an expiry and
+opens the socket again after a drop; `EventStream::state` is `Starting`, `Live`,
+`Stale` or `Stopped`, events are covered only while `Live`, and nothing is replayed
+after a gap. A stop closes the socket and leaves the key; the key is never logged.
+No account or order state is derived from the events yet. The session is not handed out: `state`, `state_changes`,
 `is_logged_on`, `budgets`, `ws_call` and `rest()` are the client's own.
 
 A live check against the futures test environment, with the user's own test key
