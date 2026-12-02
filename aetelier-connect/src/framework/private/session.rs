@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ use super::api::{
     ApiDecoder, ApiError, ApiEvent, ApiFrame, ApiHooks, ApiResponse, RateLimit,
     WS_API_LIFETIME,
 };
-use super::budget::{Cost, RequestBudget, WindowUsage, admit_within, method_cost};
+use super::budget::{Cost, SharedBudget, WindowUsage, admit_within, method_cost};
 use super::lists::{NewOrderList, OrderListRef, OrderListReport};
 use super::request::{
     AccountSnapshot, AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome,
@@ -269,8 +269,7 @@ struct Inner {
     authenticated: AtomicBool,
     desired: Mutex<Desired>,
     rejected: Mutex<Option<(LogonReason, ApiError)>>,
-    budget: Mutex<RequestBudget>,
-    clock_offset_ms: AtomicI64,
+    budget: SharedBudget,
     next_id: AtomicU64,
     generation: AtomicU64,
     reconnects: AtomicU64,
@@ -294,8 +293,7 @@ impl Inner {
     }
 
     fn venue_time_ms(&self) -> u64 {
-        let adjusted = now_ms() as i64 + self.clock_offset_ms.load(Ordering::Relaxed);
-        u64::try_from(adjusted).unwrap_or(0)
+        self.budget.venue_time_ms()
     }
 
     fn fail_pending(&self) {
@@ -359,7 +357,7 @@ impl Inner {
         self.await_sendable().await?;
         let cost = (self.config.cost)(method, &params);
         admit_within(&self.config.venue, self.config.request_timeout, || {
-            lock(&self.budget).admit(&cost, self.venue_time_ms())
+            self.budget.admit(&cost, self.venue_time_ms())
         })
         .await
         .map_err(|wait| ApiFailure::Limited {
@@ -386,7 +384,7 @@ impl Inner {
         lock(&self.pending).insert(id.clone(), tx);
         let frame = json!({ "id": id, "method": method, "params": params });
         let outbound = lock(&self.outbound).clone();
-        lock(&self.budget).charge(&cost, self.venue_time_ms());
+        self.budget.charge(&cost, self.venue_time_ms());
         if outbound
             .send(Message::Text(frame.to_string().into()))
             .await
@@ -412,7 +410,7 @@ impl Inner {
     fn account_for(&self, response: &ApiResponse) {
         let now = self.venue_time_ms();
         if !response.rate_limits.is_empty() {
-            lock(&self.budget).observe(&response.rate_limits, now);
+            self.budget.observe(&response.rate_limits, now);
         }
         if let Some(error) = &response.error
             && error.class() == RetryClass::Penalized
@@ -426,7 +424,7 @@ impl Inner {
     }
 
     fn budget_usage(&self) -> Vec<WindowUsage> {
-        lock(&self.budget).snapshot(self.venue_time_ms())
+        self.budget.snapshot(self.venue_time_ms())
     }
 
     async fn call(
@@ -452,7 +450,7 @@ impl Inner {
             .and_then(|t| t.as_i64())
             .ok_or_else(|| ApiFailure::Malformed("time.serverTime".into()))?;
         let offset = server - (before + after) / 2;
-        self.clock_offset_ms.store(offset, Ordering::Relaxed);
+        self.budget.set_clock_offset_ms(offset);
         Ok(offset)
     }
 
@@ -817,6 +815,14 @@ impl ApiSession {
         config: SessionConfig,
         material: impl Into<Arc<KeyMaterial>>,
     ) -> (Self, mpsc::Receiver<ApiEvent>) {
+        Self::connect_with_budget(config, material, SharedBudget::new())
+    }
+
+    pub fn connect_with_budget(
+        config: SessionConfig,
+        material: impl Into<Arc<KeyMaterial>>,
+        budget: SharedBudget,
+    ) -> (Self, mpsc::Receiver<ApiEvent>) {
         let (event_tx, event_rx) = mpsc::channel(FRAME_DEPTH);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_DEPTH);
@@ -832,8 +838,7 @@ impl ApiSession {
             authenticated: AtomicBool::new(false),
             desired: Mutex::default(),
             rejected: Mutex::default(),
-            budget: Mutex::default(),
-            clock_offset_ms: AtomicI64::new(0),
+            budget,
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
@@ -889,7 +894,7 @@ impl ApiSession {
             .get("rateLimits")
             .and_then(|r| serde_json::from_value(r.clone()).ok())
             .unwrap_or_default();
-        lock(&self.inner.budget).declare(&limits);
+        self.inner.budget.declare(&limits);
         Ok(info)
     }
 
@@ -966,15 +971,15 @@ impl ApiSession {
     }
 
     pub fn clock_offset_ms(&self) -> i64 {
-        self.inner.clock_offset_ms.load(Ordering::Relaxed)
+        self.inner.budget.clock_offset_ms()
     }
 
     pub fn set_clock_offset_ms(&self, offset: i64) {
-        self.inner.clock_offset_ms.store(offset, Ordering::Relaxed);
+        self.inner.budget.set_clock_offset_ms(offset);
     }
 
     pub fn declare_rate_limits(&self, limits: &[RateLimit]) {
-        lock(&self.inner.budget).declare(limits);
+        self.inner.budget.declare(limits);
     }
 
     pub fn venue_time_ms(&self) -> u64 {
@@ -1317,7 +1322,7 @@ impl ApiSession {
             .await?;
         let limits: Vec<RateLimit> = serde_json::from_value(result)
             .map_err(|_| ApiFailure::Malformed("account.rateLimits.orders".into()))?;
-        lock(&self.inner.budget).observe(&limits, self.venue_time_ms());
+        self.inner.budget.observe(&limits, self.venue_time_ms());
         Ok(limits)
     }
 

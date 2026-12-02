@@ -1,6 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -8,7 +7,7 @@ use serde_json::Value;
 
 use super::api::{ApiError, RateLimit};
 use super::budget::{
-    Cost, Interval, LimitKind, RequestBudget, WindowKey, WindowUsage, admit_within,
+    Cost, Interval, LimitKind, SharedBudget, WindowKey, WindowUsage, admit_within,
 };
 use super::session::{ApiFailure, REQUEST_TIMEOUT, now_ms};
 use super::sign::KeyMaterial;
@@ -49,8 +48,7 @@ pub struct SignedRest {
     config: RestConfig,
     material: Arc<KeyMaterial>,
     http: reqwest::Client,
-    clock_offset_ms: AtomicI64,
-    budget: Mutex<RequestBudget>,
+    budget: SharedBudget,
 }
 
 impl fmt::Debug for SignedRest {
@@ -129,6 +127,14 @@ impl SignedRest {
         config: RestConfig,
         material: impl Into<Arc<KeyMaterial>>,
     ) -> Result<Self, ApiFailure> {
+        Self::with_budget(config, material, SharedBudget::new())
+    }
+
+    pub fn with_budget(
+        config: RestConfig,
+        material: impl Into<Arc<KeyMaterial>>,
+        budget: SharedBudget,
+    ) -> Result<Self, ApiFailure> {
         let http = reqwest::Client::builder()
             .timeout(config.request_timeout)
             .build()
@@ -137,8 +143,7 @@ impl SignedRest {
             config,
             material: material.into(),
             http,
-            clock_offset_ms: AtomicI64::new(0),
-            budget: Mutex::default(),
+            budget,
         })
     }
 
@@ -147,30 +152,23 @@ impl SignedRest {
     }
 
     pub fn clock_offset_ms(&self) -> i64 {
-        self.clock_offset_ms.load(Ordering::Relaxed)
+        self.budget.clock_offset_ms()
     }
 
     pub fn set_clock_offset_ms(&self, offset: i64) {
-        self.clock_offset_ms.store(offset, Ordering::Relaxed);
+        self.budget.set_clock_offset_ms(offset);
     }
 
     pub fn venue_time_ms(&self) -> u64 {
-        let local = i64::try_from(now_ms()).unwrap_or(i64::MAX);
-        u64::try_from(local.saturating_add(self.clock_offset_ms())).unwrap_or(0)
+        self.budget.venue_time_ms()
     }
 
     pub fn declare(&self, limits: &[RateLimit]) {
-        self.lock_budget().declare(limits);
+        self.budget.declare(limits);
     }
 
     pub fn budget(&self) -> Vec<WindowUsage> {
-        self.lock_budget().snapshot(self.venue_time_ms())
-    }
-
-    fn lock_budget(&self) -> std::sync::MutexGuard<'_, RequestBudget> {
-        self.budget
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.budget.snapshot(self.venue_time_ms())
     }
 
     pub async fn sync_clock(&self, path: &str) -> Result<i64, ApiFailure> {
@@ -199,7 +197,7 @@ impl SignedRest {
         let call = format!("{method} {path}");
         let cost = Cost::new(weight, 0);
         admit_within(&self.config.venue, self.config.request_timeout, || {
-            self.lock_budget().admit(&cost, self.venue_time_ms())
+            self.budget.admit(&cost, self.venue_time_ms())
         })
         .await
         .map_err(|wait| ApiFailure::Limited {
@@ -229,7 +227,7 @@ impl SignedRest {
             request = request.header(API_KEY_HEADER, self.material.api_key.expose());
         }
 
-        self.lock_budget().charge(&cost, self.venue_time_ms());
+        self.budget.charge(&cost, self.venue_time_ms());
         let response = request.send().await.map_err(|_| ApiFailure::Unknown {
             method: call.clone(),
         })?;
@@ -246,7 +244,7 @@ impl SignedRest {
             .map(str::to_owned);
         let now = self.venue_time_ms();
         if !counts.is_empty() {
-            self.lock_budget().observe_counts(&counts, now);
+            self.budget.observe_counts(&counts, now);
         }
         let body = response.text().await.map_err(|_| ApiFailure::Unknown {
             method: call.clone(),
