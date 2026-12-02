@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 
 use super::api::RateLimit;
+use super::session::now_ms;
 use crate::framework::venue_http::penalty_gate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -180,6 +183,69 @@ pub struct RequestBudget {
     windows: BTreeMap<WindowKey, Window>,
 }
 
+#[derive(Debug, Default)]
+struct Shared {
+    budget: Mutex<RequestBudget>,
+    clock_offset_ms: AtomicI64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SharedBudget(Arc<Shared>);
+
+impl SharedBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RequestBudget> {
+        self.0
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn clock_offset_ms(&self) -> i64 {
+        self.0.clock_offset_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_clock_offset_ms(&self, offset: i64) {
+        self.0.clock_offset_ms.store(offset, Ordering::Relaxed);
+    }
+
+    pub fn venue_time_ms(&self) -> u64 {
+        let local = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        u64::try_from(local.saturating_add(self.clock_offset_ms())).unwrap_or(0)
+    }
+
+    pub fn declare(&self, limits: &[RateLimit]) {
+        self.lock().declare(limits);
+    }
+
+    pub fn observe(&self, limits: &[RateLimit], now_ms: u64) {
+        self.lock().observe(limits, now_ms);
+    }
+
+    pub fn observe_counts(&self, counts: &[(WindowKey, u64)], now_ms: u64) {
+        self.lock().observe_counts(counts, now_ms);
+    }
+
+    pub fn admit(&self, cost: &Cost, now_ms: u64) -> Admission {
+        self.lock().admit(cost, now_ms)
+    }
+
+    pub fn charge(&self, cost: &Cost, now_ms: u64) {
+        self.lock().charge(cost, now_ms);
+    }
+
+    pub fn snapshot(&self, now_ms: u64) -> Vec<WindowUsage> {
+        self.lock().snapshot(now_ms)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+}
+
 impl RequestBudget {
     pub fn declare(&mut self, limits: &[RateLimit]) {
         for limit in limits {
@@ -198,29 +264,38 @@ impl RequestBudget {
             let Some(key) = WindowKey::from_rate_limit(limit) else {
                 continue;
             };
-            let window = self
-                .windows
-                .entry(key)
-                .or_insert_with(|| Window::new(key, limit.limit));
-            window.limit = limit.limit;
-            window.venue_count = limit.count;
-            window.venue_window_start = Some(key.window_start(now_ms));
-            window.local_count = 0;
-            window.local_window_start = Some(key.window_start(now_ms));
+            self.observe_window(key, Some(limit.limit), limit.count, now_ms);
         }
     }
 
     pub fn observe_counts(&mut self, counts: &[(WindowKey, u64)], now_ms: u64) {
         for (key, count) in counts {
-            let window = self
-                .windows
-                .entry(*key)
-                .or_insert_with(|| Window::new(*key, 0));
-            window.venue_count = *count;
-            window.venue_window_start = Some(key.window_start(now_ms));
-            window.local_count = 0;
-            window.local_window_start = Some(key.window_start(now_ms));
+            self.observe_window(*key, None, *count, now_ms);
         }
+    }
+
+    fn observe_window(
+        &mut self,
+        key: WindowKey,
+        limit: Option<u64>,
+        count: u64,
+        now_ms: u64,
+    ) {
+        let start = key.window_start(now_ms);
+        let window = self
+            .windows
+            .entry(key)
+            .or_insert_with(|| Window::new(key, limit.unwrap_or(0)));
+        if let Some(limit) = limit {
+            window.limit = limit;
+        }
+        if window.venue_window_start == Some(start) && count <= window.venue_count {
+            return;
+        }
+        window.venue_count = count;
+        window.venue_window_start = Some(start);
+        window.local_count = 0;
+        window.local_window_start = Some(start);
     }
 
     pub fn admit(&self, cost: &Cost, now_ms: u64) -> Admission {

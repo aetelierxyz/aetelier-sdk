@@ -840,14 +840,10 @@ async fn main() {
             ))
         },
     );
-    let (ws_budget, rest_budget) = client.budgets();
     println!(
-        "budget ws {:?} rest {:?}",
-        ws_budget
-            .iter()
-            .map(|w| (w.used, w.limit))
-            .collect::<Vec<_>>(),
-        rest_budget
+        "budget {:?}",
+        client
+            .budget()
             .iter()
             .map(|w| (w.used, w.limit))
             .collect::<Vec<_>>()

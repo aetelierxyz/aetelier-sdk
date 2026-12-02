@@ -22,7 +22,7 @@ use super::stream::{
 use super::symbol::{FuturesFilters, FuturesSymbol};
 use crate::clients::disconnect::WssExitReason;
 use crate::framework::private::api::RateLimit;
-use crate::framework::private::budget::{WindowUsage, futures_method_cost};
+use crate::framework::private::budget::{SharedBudget, WindowUsage, futures_method_cost};
 use crate::framework::private::request::{
     HistoryQuery, OrderRef, ParseError, RequestError, required, text,
 };
@@ -145,8 +145,10 @@ impl FuturesClient {
         let mut rest_config = RestConfig::new(config.rest_base, config.venue);
         rest_config.request_timeout = config.request_timeout;
         rest_config.recv_window_ms = config.recv_window_ms;
-        let rest = SignedRest::new(rest_config, Arc::clone(&material))?;
-        let (ws, mut events) = ApiSession::connect(session, material);
+        let budget = SharedBudget::new();
+        let rest =
+            SignedRest::with_budget(rest_config, Arc::clone(&material), budget.clone())?;
+        let (ws, mut events) = ApiSession::connect_with_budget(session, material, budget);
         tokio::spawn(async move { while events.recv().await.is_some() {} });
         Ok(Self { ws, rest, stream })
     }
@@ -184,14 +186,12 @@ impl FuturesClient {
         self.rest.venue_time_ms()
     }
 
-    pub fn budgets(&self) -> (Vec<WindowUsage>, Vec<WindowUsage>) {
-        (self.ws.budget(), self.rest.budget())
+    pub fn budget(&self) -> Vec<WindowUsage> {
+        self.ws.budget()
     }
 
     pub async fn sync_clock(&self) -> Result<i64, ApiFailure> {
-        let offset = self.rest.sync_clock("/fapi/v1/time").await?;
-        self.ws.set_clock_offset_ms(offset);
-        Ok(offset)
+        self.rest.sync_clock("/fapi/v1/time").await
     }
 
     pub async fn logon(&self) -> Result<Value, ApiFailure> {
@@ -694,7 +694,7 @@ mod tests {
             "status": 200,
             "result": result,
             "rateLimits": [
-                { "rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400, "count": 9 },
+                { "rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400, "count": 20 },
                 { "rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300, "count": 1 }
             ]
         })
@@ -1077,10 +1077,11 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(format!("{method} {target} key={keyed}"));
+                    let used = 10 + state.requests.lock().unwrap().len();
                     let (status, body) = rest_answer(&method, path, query, &state);
                     let body = body.to_string();
                     let answer = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nX-MBX-USED-WEIGHT-1M: 12\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nX-MBX-USED-WEIGHT-1M: {used}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(answer.as_bytes()).await;
@@ -1104,7 +1105,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_clock_and_the_rules_come_from_rest_and_feed_both_budgets() {
+    async fn the_clock_and_the_rules_come_from_rest_and_feed_one_budget() {
         let (client, state) = connected(ed25519(), "futures_test_rules").await;
         let offset = client.sync_clock().await.unwrap();
         assert!((1_000..=3_000).contains(&offset), "offset {offset}");
@@ -1118,13 +1119,23 @@ mod tests {
             client.symbol("NOPE").await.unwrap_err(),
             OrderFailure::Parse(_)
         ));
-        let (ws_budget, rest_budget) = client.budgets();
-        assert_eq!(ws_budget.len(), 3);
-        let weight = rest_budget
-            .iter()
-            .find(|w| w.key.kind == LimitKind::RequestWeight)
+        let budget = client.budget();
+        assert_eq!(budget.len(), 3);
+        let weight = |usage: &[WindowUsage]| {
+            usage
+                .iter()
+                .find(|w| w.key.kind == LimitKind::RequestWeight)
+                .map(|w| (w.limit, w.used))
+                .unwrap()
+        };
+        assert_eq!(weight(&budget), (2400, 13));
+        client
+            .ws_call("session.status", Map::new(), Security::Public)
+            .await
             .unwrap();
-        assert_eq!((weight.limit, weight.used), (2400, 12));
+        assert_eq!(weight(&client.budget()), (2400, 20));
+        client.symbol("SOLUSDC").await.unwrap();
+        assert_eq!(weight(&client.budget()), (2400, 21));
 
         let mark = client.mark_price("SOLUSDC").await.unwrap();
         assert_eq!(mark.mark_price, d("150.1"));

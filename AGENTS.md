@@ -59,7 +59,7 @@ Fixtures and their provenance: `aetelier-connect/datasets/README.md`. The
 The `private` feature of `aetelier-connect` (off by default, `aetelier-sdk/private`
 re-exports it) is a signed client library for a venue's private WebSocket API:
 `framework::private::{sign, api, session, request, status, store, lists, sor,
-symbol}`. First venue:
+symbol, redact}`. First venue:
 Binance Spot. It signs with Ed25519 (`session.logon`) or HMAC-SHA-256, correlates
 requests by id, restores logon and account-event subscription after a
 reconnect, types orders, cancels, cancel-replace, amend, queries, execution
@@ -120,7 +120,20 @@ coverage was last lost, and nothing is replayed after a gap. A stop closes the s
 `Live`). `FuturesOwnOrder` follows one order from its answers and its
 `ORDER_TRADE_UPDATE` events (`Intended`, `Sent`, `Unknown`, `Resting`, `Done`); a
 collection of orders, persistence and recovery are the caller's. The session is not handed out: `state`, `state_changes`,
-`is_logged_on`, `budgets`, `ws_call` and `rest()` are the client's own.
+`is_logged_on`, `budget`, `ws_call` and `rest()` are the client's own. The WebSocket API
+session and the REST client admit and charge against one request budget
+(`budget::SharedBudget`, which also carries the venue clock offset), since the venue counts
+both transports in one request-weight window; a count reported by either transport bounds
+the next send on both, and a stale count never lowers the one held.
+
+The SDK writes no log line from `framework::private`; the transport logs an endpoint
+label, error texts and counts. `redact::redact_all` rewrites captured private frames
+before they are committed as fixtures: keys, signatures and listen keys become
+`redacted`, `uid` becomes 0, order, list, Trade and algo ids become small numbers and
+client ids `client-n` in first-seen order so correlations survive, balances and position
+amounts become their difference from the first value seen for the same asset or position,
+and timestamps are shifted so the earliest is 1 700 000 000 000 ms with their spacing
+kept; sentinels, prices, quantities and deltas stay; `RedactionReport` counts what changed.
 
 A live check against the futures test environment, with the user's own test key
 (an Ed25519 key, or an HMAC secret in `BINANCE_FUTURES_TESTNET_HMAC_SECRET`):
