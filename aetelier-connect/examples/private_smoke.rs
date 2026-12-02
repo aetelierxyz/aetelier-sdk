@@ -1,14 +1,13 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use aetelier_connect::framework::private::ids::ClientIdMint;
 use aetelier_connect::framework::private::lists::{
     ListStatus, NewOrderList, OrderListRef,
 };
 use aetelier_connect::framework::private::request::{
     AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome, HalfOutcome,
-    HistoryQuery, NewOrder, OrderAnswer, OrderKind, OrderRef, ReplaceMode, Side,
-    SymbolFilters, TimeInForce, dec, decimal_text,
+    HistoryQuery, NewOrder, OrderAnswer, OrderKind, OrderRef, ReplaceMode, ResponseType,
+    Side, SymbolFilters, TimeInForce, dec, decimal_text,
 };
 use aetelier_connect::framework::private::session::{
     ApiSession, OrderFailure, Security, SessionConfig,
@@ -25,6 +24,8 @@ const DEFAULT_ENDPOINT: &str = "wss://ws-api.testnet.binance.vision/ws-api/v3";
 const DEFAULT_SYMBOL: &str = "BTCUSDT";
 const DEFAULT_API_KEY_ENV: &str = "BINANCE_TESTNET_API_KEY";
 const DEFAULT_ED25519_ENV: &str = "BINANCE_TESTNET_ED25519_KEY";
+const TEST_HOSTS: [&str; 2] =
+    ["ws-api.testnet.binance.vision", "demo-ws-api.binance.com"];
 const EVENT_WAIT: Duration = Duration::from_secs(10);
 const SETTLE_QUIET: Duration = Duration::from_millis(1_500);
 
@@ -69,6 +70,22 @@ fn parse_args() -> Args {
         }
     }
     parsed
+}
+
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    host.split(':').next().unwrap_or(host)
+}
+
+fn is_test_host(url: &str) -> bool {
+    let host = host_of(url);
+    TEST_HOSTS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(host))
 }
 
 fn step(name: &str, outcome: Result<String, String>) -> bool {
@@ -128,20 +145,33 @@ fn halves_text(outcome: &CancelReplaceOutcome) -> String {
 }
 
 async fn cancel_unread(session: &ApiSession, symbol: &str, failure: &OrderFailure) {
-    let OrderFailure::Parse(unread) = failure else {
+    let OrderFailure::AcceptedUnread { client_id, error } = failure else {
         return;
     };
-    let by = match (unread.order_id, &unread.client_order_id) {
-        (Some(order_id), _) => OrderRef::Id(order_id),
-        (None, Some(client_order_id)) => OrderRef::ClientId(client_order_id.clone()),
-        (None, None) => return,
+    let by = match error.order_id {
+        Some(order_id) => OrderRef::Id(order_id),
+        None => OrderRef::ClientId(client_id.clone()),
     };
     step(
-        "order.cancel after an unreadable answer",
+        "order.cancel after an unread answer",
         session
             .cancel_order(&CancelOrder::new(symbol, by))
             .await
             .map(|report| format!("status {:?}", report.status))
+            .map_err(|e| e.to_string()),
+    );
+}
+
+async fn cancel_unread_list(session: &ApiSession, symbol: &str, failure: &OrderFailure) {
+    let OrderFailure::AcceptedUnread { client_id, .. } = failure else {
+        return;
+    };
+    step(
+        "orderList.cancel after an unread answer",
+        session
+            .cancel_order_list(symbol, &OrderListRef::ClientId(client_id.clone()), None)
+            .await
+            .map(|report| format!("list status {:?}", report.list_order_status))
             .map_err(|e| e.to_string()),
     );
 }
@@ -205,6 +235,90 @@ async fn wait_for_list(
     }
 }
 
+struct ListRun<'a> {
+    session: &'a ApiSession,
+    symbol: &'a str,
+    filters: &'a SymbolFilters,
+    last: Decimal,
+}
+
+async fn list_round_trip(
+    run: &ListRun<'_>,
+    events: &mut Events,
+    account: &mut AccountState,
+    name: &str,
+    list: &NewOrderList,
+) -> bool {
+    let list_id = list.list_client_order_id.clone().unwrap_or_default();
+    let place = format!("orderList.place.{name}");
+    let report = match run
+        .session
+        .place_order_list(list, Some(run.filters), Some(run.last))
+        .await
+    {
+        Ok(report) => report,
+        Err(e) => {
+            step(&place, Err(e.to_string()));
+            cancel_unread_list(run.session, run.symbol, &e).await;
+            return false;
+        }
+    };
+    step(
+        &place,
+        Ok(format!(
+            "orderListId {} {} {:?} {:?}, {} orders, {} order reports",
+            report.order_list_id,
+            report.contingency_type,
+            report.list_status_type,
+            report.list_order_status,
+            report.orders.len(),
+            report.order_reports.len()
+        )),
+    );
+    let mut ok = step(
+        &format!("listStatus event {name}"),
+        wait_for_list(events, account, &list_id)
+            .await
+            .map(|status| {
+                format!(
+                    "{:?} {:?} reject reason {}",
+                    status.list_status_type,
+                    status.list_order_status,
+                    status.reject_reason
+                )
+            }),
+    );
+    ok &= step(
+        &format!("orderList.status {name}"),
+        run.session
+            .order_list_status(&OrderListRef::ClientId(list_id.clone()))
+            .await
+            .map(|found| {
+                format!(
+                    "orderListId {} {:?}",
+                    found.order_list_id, found.list_order_status
+                )
+            })
+            .map_err(|e| e.to_string()),
+    );
+    ok &= step(
+        &format!("orderList.cancel {name}"),
+        run.session
+            .cancel_order_list(run.symbol, &OrderListRef::Id(report.order_list_id), None)
+            .await
+            .map(|done| {
+                format!(
+                    "{:?} {:?}, {} order reports",
+                    done.list_status_type,
+                    done.list_order_status,
+                    done.order_reports.len()
+                )
+            })
+            .map_err(|e| e.to_string()),
+    );
+    ok
+}
+
 async fn settle_events(
     events: &mut Events,
     account: &mut AccountState,
@@ -223,6 +337,13 @@ async fn settle_events(
 #[tokio::main]
 async fn main() {
     let args = parse_args();
+    if !is_test_host(&args.endpoint) {
+        println!(
+            "FAIL  endpoint: {} is not a known test host and this run places orders",
+            host_of(&args.endpoint)
+        );
+        std::process::exit(2);
+    }
     let env = KeyEnv {
         api_key_env: args.api_key_env.clone(),
         hmac_secret_env: None,
@@ -724,14 +845,6 @@ async fn main() {
         );
     }
 
-    let mint = match ClientIdMint::new("smk") {
-        Ok(mint) => mint,
-        Err(why) => {
-            println!("FAIL  client id mint: {why}");
-            session.drain().await;
-            std::process::exit(1);
-        }
-    };
     let rules = match session.symbol_info(&args.symbol).await {
         Ok(rules) => {
             step(
@@ -843,6 +956,12 @@ async fn main() {
         .unwrap_or(Decimal::from_str("1.15").unwrap());
     let up_factor = band_ceiling.min(Decimal::from_str("1.15").unwrap());
     let up = floor_to(last * up_factor, tick);
+    let run = ListRun {
+        session: &session,
+        symbol: &args.symbol,
+        filters: &filters,
+        last,
+    };
     if rules.as_ref().is_some_and(|r| r.oco_allowed) && up > last {
         let mut above = NewOrder::new(
             args.symbol.clone(),
@@ -854,78 +973,140 @@ async fn main() {
             },
         );
         above.quantity = Some(quantity);
-        let above = above.with_client_order_id(mint.next_id());
+        let above = above.with_client_order_id(format!("{client_order_id}a"));
         let below =
             NewOrder::limit_maker(args.symbol.clone(), Side::Buy, quantity, price)
-                .with_client_order_id(mint.next_id());
-        let list_id = mint.next_id();
-        let oco =
-            NewOrderList::oco(above, below).with_list_client_order_id(list_id.clone());
+                .with_client_order_id(format!("{client_order_id}b"));
+        let oco = NewOrderList::oco(above, below)
+            .with_list_client_order_id(format!("{client_order_id}l"));
         println!(
-            "order list OCO BUY {} {}: stop limit at {}, limit maker at {} (list id {list_id})",
+            "order list OCO BUY {} {}: stop limit at {}, limit maker at {}",
             args.symbol,
             decimal_text(quantity),
             decimal_text(up),
             decimal_text(price)
         );
+        all_ok &= list_round_trip(&run, &mut events, &mut account, "oco", &oco).await;
+    } else {
+        println!(
+            "skip  orderList.place.oco: not allowed on the symbol or no room in the price band"
+        );
+    }
+
+    let ask_floor = filters
+        .percent_price
+        .as_ref()
+        .map(|p| p.ask_down * Decimal::from_str("1.05").unwrap())
+        .unwrap_or(Decimal::ZERO);
+    let down = floor_to(
+        last * ask_floor.max(Decimal::from_str("0.9").unwrap()),
+        tick,
+    );
+    if rules.as_ref().is_some_and(|r| r.oto_allowed)
+        && up > last
+        && down > Decimal::ZERO
+        && down < last
+    {
+        let working =
+            NewOrder::limit_maker(args.symbol.clone(), Side::Buy, quantity, price)
+                .with_client_order_id(format!("{client_order_id}w"));
+        let pending =
+            NewOrder::limit_maker(args.symbol.clone(), Side::Sell, quantity, up)
+                .with_client_order_id(format!("{client_order_id}p"));
+        let oto = NewOrderList::oto(working, pending)
+            .with_list_client_order_id(format!("{client_order_id}o"));
+        println!(
+            "order list OTO {} {}: working limit maker BUY at {}, pending limit maker SELL at {}",
+            args.symbol,
+            decimal_text(quantity),
+            decimal_text(price),
+            decimal_text(up)
+        );
+        all_ok &= list_round_trip(&run, &mut events, &mut account, "oto", &oto).await;
+
+        let working =
+            NewOrder::limit_maker(args.symbol.clone(), Side::Buy, quantity, price)
+                .with_client_order_id(format!("{client_order_id}c1"));
+        let take = NewOrder::limit_maker(args.symbol.clone(), Side::Sell, quantity, up)
+            .with_client_order_id(format!("{client_order_id}c2"));
+        let mut stop = NewOrder::new(
+            args.symbol.clone(),
+            Side::Sell,
+            OrderKind::StopLossLimit {
+                price: down,
+                stop_price: Some(down),
+                time_in_force: TimeInForce::Gtc,
+            },
+        );
+        stop.quantity = Some(quantity);
+        let stop = stop.with_client_order_id(format!("{client_order_id}c3"));
+        let otoco = NewOrderList::otoco(working, take, stop)
+            .with_list_client_order_id(format!("{client_order_id}c"));
+        println!(
+            "order list OTOCO {} {}: working BUY at {}, pending SELL limit maker at {} and stop limit at {}",
+            args.symbol,
+            decimal_text(quantity),
+            decimal_text(price),
+            decimal_text(up),
+            decimal_text(down)
+        );
+        all_ok &= list_round_trip(&run, &mut events, &mut account, "otoco", &otoco).await;
+    } else {
+        println!(
+            "skip  orderList.place.oto and otoco: not allowed on the symbol or no room in the price band"
+        );
+    }
+
+    if rules.as_ref().is_some_and(|r| r.iceberg_allowed) {
+        let total = quantity * Decimal::from(2);
+        let mut iceberg =
+            NewOrder::limit_maker(args.symbol.clone(), Side::Buy, total, price)
+                .with_client_order_id(format!("{client_order_id}i"));
+        iceberg.iceberg_qty = Some(quantity);
+        iceberg.response_type = Some(ResponseType::Result);
+        println!(
+            "order LIMIT_MAKER BUY {} {} at {} iceberg {}",
+            args.symbol,
+            decimal_text(total),
+            decimal_text(price),
+            decimal_text(quantity)
+        );
         match session
-            .place_order_list(&oco, Some(&filters), Some(last))
+            .place_order(&iceberg, Some(&filters), Some(last))
             .await
         {
-            Ok(report) => {
-                step(
-                    "orderList.place.oco",
-                    Ok(format!(
-                        "orderListId {} {} {:?} {:?}, {} orders, {} order reports",
-                        report.order_list_id,
-                        report.contingency_type,
-                        report.list_status_type,
-                        report.list_order_status,
-                        report.orders.len(),
-                        report.order_reports.len()
-                    )),
+            Ok(answer) => {
+                let kept = answer.report().and_then(|report| report.iceberg_qty);
+                all_ok &= step(
+                    "order.place LIMIT_MAKER iceberg",
+                    if kept == Some(quantity) {
+                        Ok(format!(
+                            "{} icebergQty {}",
+                            answer_text(&answer),
+                            decimal_text(quantity)
+                        ))
+                    } else {
+                        Err(format!(
+                            "{} icebergQty {:?}, sent {}",
+                            answer_text(&answer),
+                            kept.map(decimal_text),
+                            decimal_text(quantity)
+                        ))
+                    },
                 );
                 all_ok &= step(
-                    "listStatus event",
-                    wait_for_list(&mut events, &mut account, &list_id)
-                        .await
-                        .map(|status| {
-                            format!(
-                                "{:?} {:?} reject reason {}",
-                                status.list_status_type,
-                                status.list_order_status,
-                                status.reject_reason
-                            )
-                        }),
-                );
-                all_ok &= step(
-                    "orderList.status",
+                    "order.cancel LIMIT_MAKER iceberg",
                     session
-                        .order_list_status(&OrderListRef::ClientId(list_id.clone()))
+                        .cancel_order(&CancelOrder::new(
+                            args.symbol.clone(),
+                            OrderRef::Id(answer.order_id()),
+                        ))
                         .await
-                        .map(|found| {
+                        .map(|report| {
                             format!(
-                                "orderListId {} {:?}",
-                                found.order_list_id, found.list_order_status
-                            )
-                        })
-                        .map_err(|e| e.to_string()),
-                );
-                all_ok &= step(
-                    "orderList.cancel",
-                    session
-                        .cancel_order_list(
-                            &args.symbol,
-                            &OrderListRef::Id(report.order_list_id),
-                            None,
-                        )
-                        .await
-                        .map(|done| {
-                            format!(
-                                "{:?} {:?}, {} order reports",
-                                done.list_status_type,
-                                done.list_order_status,
-                                done.order_reports.len()
+                                "status {:?} icebergQty {:?}",
+                                report.status,
+                                report.iceberg_qty.map(decimal_text)
                             )
                         })
                         .map_err(|e| e.to_string()),
@@ -933,13 +1114,13 @@ async fn main() {
             }
             Err(e) => {
                 all_ok = false;
-                step("orderList.place.oco", Err(e.to_string()));
+                step("order.place LIMIT_MAKER iceberg", Err(e.to_string()));
                 cancel_unread(&session, &args.symbol, &e).await;
             }
         }
     } else {
         println!(
-            "skip  orderList.place.oco: not allowed on the symbol or no room in the price band"
+            "skip  order.place LIMIT_MAKER iceberg: icebergs not allowed on the symbol"
         );
     }
 
@@ -957,7 +1138,7 @@ async fn main() {
         let mut trailing = NewOrder::new(args.symbol.clone(), Side::Buy, trailing_kind);
         trailing.quantity = Some(quantity);
         trailing.trailing_delta = Some(delta);
-        let trailing = trailing.with_client_order_id(mint.next_id());
+        let trailing = trailing.with_client_order_id(format!("{client_order_id}t"));
         println!(
             "order TAKE_PROFIT_LIMIT BUY {} {} at {} trailing delta {delta}",
             args.symbol,

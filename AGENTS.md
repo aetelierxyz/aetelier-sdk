@@ -59,7 +59,7 @@ Fixtures and their provenance: `aetelier-connect/datasets/README.md`. The
 The `private` feature of `aetelier-connect` (off by default, `aetelier-sdk/private`
 re-exports it) is a signed client library for a venue's private WebSocket API:
 `framework::private::{sign, api, session, request, status, store, lists, sor,
-symbol, ids, own}`. First venue:
+symbol}`. First venue:
 Binance Spot. It signs with Ed25519 (`session.logon`) or HMAC-SHA-256, correlates
 requests by id, restores logon and account-event subscription after a
 reconnect, types orders, cancels, cancel-replace, amend, queries, execution
@@ -86,10 +86,37 @@ base-quantity `MARKET` orders. `NewOrder` takes `trailing_delta`, `strategy_id` 
 `strategy_type`; a stop order needs a stop price or a trailing delta. `symbol_info`
 returns `SymbolInfo` (assets, precisions, status, filters), `price` and `book_ticker`
 the last price and the best bid and ask, `commission` a symbol's rates, `all_orders`
-the order history and `unfilled_order_count` the venue's order counts. `RangeStep::floor`
-and `ceil` round onto the venue's step, `ClientIdMint` mints client order ids,
-`OwnOrders` routes answers and execution reports to many own orders, and
-`subscribe_events_signed` subscribes account events without a logon (HMAC or Ed25519).
+the order history and `unfilled_order_count` the venue's order counts.
+`subscribe_events_signed` subscribes account events without a logon (HMAC or Ed25519)
+and `is_logged_on` tells whether the current connection is logged on.
+`ApiFailure::Limited` refuses, with the time left, a request whose wait at the penalty
+gate or the request budget would exceed one request timeout. A placing call whose
+answer cannot be read returns `OrderFailure::AcceptedUnread` with the client id.
+`close_all` returns `CloseAll` with the cancel outcome, the canceled orders and the
+confirming read. Client order ids, rounding onto the step and collections of own
+orders are the caller's: the client refuses an order without a client id and mints none.
+
+Binance USDⓈ-M futures: `framework::private::binance_usdm` (`client`, `order`, `account`,
+`symbol`) over `framework::private::rest::SignedRest` and the same session type.
+`FuturesClient::connect(FuturesConfig::production() or testnet(), KeyMaterial)`;
+orders (`FuturesOrder`: LIMIT, MARKET, GTX post-only, reduce-only), `modify_order`,
+`cancel_order`, `order_status`, `open_orders`, `cancel_all`, `close_all_orders` (both
+cancels attempted, each step reported, no position closed), conditional
+orders (`AlgoOrder`), `countdown_cancel`, `account`, `balances`, `positions`,
+`user_trades`, `commission_rate`, `leverage_brackets`, `account_config`,
+`symbol_config`, `mark_price`, `symbol`. An order or a conditional order without a
+client id is refused. The client reads account-wide settings and has no call that
+writes them. Hedge Mode parameters (`position_side`, `reduce_only`) are passed
+through, unchecked and unmeasured. The client opens no account-event stream: only
+the listen-key calls exist. The session is not handed out: `state`, `state_changes`,
+`is_logged_on`, `budgets`, `ws_call` and `rest()` are the client's own.
+
+A live check against the futures test environment, with the user's own test key
+(an Ed25519 key, or an HMAC secret in `BINANCE_FUTURES_TESTNET_HMAC_SECRET`):
+
+```
+BINANCE_FUTURES_TESTNET_API_KEY=<key> BINANCE_FUTURES_TESTNET_ED25519_KEY=<pem or path> cargo run -p aetelier-connect --example private_futures_smoke --features private -- --symbol BTCUSDT
+```
 
 Key material enters only through environment variables named in the
 configuration (`KeyEnv`), is zeroized and never printed. The library holds no

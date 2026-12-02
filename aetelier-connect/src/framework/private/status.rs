@@ -51,7 +51,7 @@ pub struct ExecutionReport {
     pub time_in_force: String,
     pub quantity: Decimal,
     pub price: Decimal,
-    pub stop_price: Decimal,
+    pub stop_price: Option<Decimal>,
     pub execution_type: ExecutionType,
     pub status: OrderStatus,
     pub reject_reason: String,
@@ -59,7 +59,7 @@ pub struct ExecutionReport {
     pub last_qty: Decimal,
     pub cumulative_qty: Decimal,
     pub last_price: Decimal,
-    pub commission: Decimal,
+    pub commission: Option<Decimal>,
     pub commission_asset: Option<String>,
     pub transaction_time: u64,
     pub trade_id: Option<u64>,
@@ -136,10 +136,6 @@ fn integer(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(|x| x.as_u64())
 }
 
-fn number(v: &Value, key: &str) -> Decimal {
-    dec(v.get(key)).unwrap_or(Decimal::ZERO)
-}
-
 fn need<T>(value: Option<T>, key: &str) -> Result<T, EventParseError> {
     value.ok_or_else(|| EventParseError(key.to_string()))
 }
@@ -161,17 +157,17 @@ impl AccountEvent {
                 side: text(v, "S").as_deref().and_then(Side::parse),
                 order_type: text(v, "o").unwrap_or_default(),
                 time_in_force: text(v, "f").unwrap_or_default(),
-                quantity: number(v, "q"),
-                price: number(v, "p"),
-                stop_price: number(v, "P"),
+                quantity: need(dec(v.get("q")), "q")?,
+                price: need(dec(v.get("p")), "p")?,
+                stop_price: dec(v.get("P")),
                 execution_type: ExecutionType::parse(&need(text(v, "x"), "x")?),
                 status: OrderStatus::parse(&need(text(v, "X"), "X")?),
                 reject_reason: text(v, "r").unwrap_or_default(),
                 order_id: need(integer(v, "i"), "i")?,
-                last_qty: number(v, "l"),
-                cumulative_qty: number(v, "z"),
-                last_price: number(v, "L"),
-                commission: number(v, "n"),
+                last_qty: need(dec(v.get("l")), "l")?,
+                cumulative_qty: need(dec(v.get("z")), "z")?,
+                last_price: need(dec(v.get("L")), "L")?,
+                commission: dec(v.get("n")),
                 commission_asset: text(v, "N"),
                 transaction_time: integer(v, "T").unwrap_or(event_time),
                 trade_id: v
@@ -182,8 +178,8 @@ impl AccountEvent {
                 working: v.get("w").and_then(|w| w.as_bool()).unwrap_or(false),
                 maker: v.get("m").and_then(|m| m.as_bool()).unwrap_or(false),
                 creation_time: integer(v, "O"),
-                cumulative_quote: number(v, "Z"),
-                last_quote: number(v, "Y"),
+                cumulative_quote: need(dec(v.get("Z")), "Z")?,
+                last_quote: need(dec(v.get("Y")), "Y")?,
                 working_time: integer(v, "W"),
                 stp_mode: text(v, "V"),
                 expiry_reason: text(v, "eR"),
@@ -210,13 +206,13 @@ impl AccountEvent {
             "balanceUpdate" => Self::BalanceDelta(BalanceDelta {
                 event_time,
                 asset: need(text(v, "a"), "a")?,
-                delta: number(v, "d"),
+                delta: need(dec(v.get("d")), "d")?,
                 clear_time: integer(v, "T").unwrap_or(event_time),
             }),
             "externalLockUpdate" => Self::ExternalLock(BalanceDelta {
                 event_time,
                 asset: need(text(v, "a"), "a")?,
-                delta: number(v, "d"),
+                delta: need(dec(v.get("d")), "d")?,
                 clear_time: integer(v, "T").unwrap_or(event_time),
             }),
             "listStatus" => Self::ListStatus(ListStatus::parse_event(v)?),
@@ -761,6 +757,33 @@ mod tests {
         assert!(
             matches!(delta, AccountEvent::BalanceDelta(ref b) if b.delta == d("100"))
         );
+
+        let no_delta = AccountEvent::parse_value(&json!({
+            "e": "balanceUpdate", "E": 1573200697110u64, "a": "BTC", "T": 1573200697068u64
+        }))
+        .unwrap_err();
+        assert_eq!(no_delta.0, "d");
+
+        let full = report_json("NEW", "NEW", "0", "0", "0.10264410", -1, 10);
+        let AccountEvent::Execution(report) = AccountEvent::parse_value(&full).unwrap()
+        else {
+            panic!("expected an execution report");
+        };
+        assert_eq!(report.commission, Some(d("0")));
+        assert_eq!(report.stop_price, Some(d("0")));
+        let mut bare = full.clone();
+        bare.as_object_mut().unwrap().remove("n");
+        bare.as_object_mut().unwrap().remove("P");
+        let AccountEvent::Execution(report) = AccountEvent::parse_value(&bare).unwrap()
+        else {
+            panic!("expected an execution report");
+        };
+        assert_eq!((report.commission, report.stop_price), (None, None));
+        for key in ["q", "p", "l", "z", "L", "Z", "Y"] {
+            let mut broken = full.clone();
+            broken.as_object_mut().unwrap().remove(key);
+            assert_eq!(AccountEvent::parse_value(&broken).unwrap_err().0, key);
+        }
 
         let ended = AccountEvent::parse_value(
             &json!({"e": "eventStreamTerminated", "E": 1728973001334u64}),

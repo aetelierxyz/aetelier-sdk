@@ -209,7 +209,7 @@ impl NewOrderList {
             }
         }
         for order in self.orders() {
-            order.validate_leg(true)?;
+            order.validate()?;
         }
         Ok(())
     }
@@ -655,10 +655,7 @@ mod tests {
                 .params()
                 .is_ok()
         );
-        assert_eq!(
-            iceberg_maker.params().unwrap_err(),
-            RequestError::IcebergNeedsGtc
-        );
+        assert!(iceberg_maker.params().is_ok());
     }
 
     fn placed() -> Value {

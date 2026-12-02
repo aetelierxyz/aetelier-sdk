@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use super::api::{
     ApiDecoder, ApiError, ApiEvent, ApiFrame, ApiHooks, ApiResponse, RateLimit,
     WS_API_LIFETIME,
 };
-use super::budget::{Admission, RequestBudget, WindowUsage, method_cost};
+use super::budget::{Cost, RequestBudget, WindowUsage, admit_within, method_cost};
 use super::lists::{NewOrderList, OrderListRef, OrderListReport};
 use super::request::{
     AccountSnapshot, AmendKeepPriority, CancelOrder, CancelReplace, CancelReplaceOutcome,
@@ -55,9 +55,13 @@ pub enum SessionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Security {
     Public,
+    ApiKey,
     Signed,
     Explicit,
 }
+
+pub type CostTable = fn(&str, &Map<String, Value>) -> Cost;
+pub const SPOT_CLOCK_METHOD: &str = "time";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogonReason {
@@ -104,6 +108,10 @@ pub enum ApiFailure {
     Unknown {
         method: String,
     },
+    Limited {
+        method: String,
+        wait_ms: u64,
+    },
     Disconnected,
     Draining,
     NotLoggedOn,
@@ -124,6 +132,12 @@ impl fmt::Display for ApiFailure {
             Self::Unknown { method } => {
                 write!(f, "outcome unknown: no response to {method}")
             }
+            Self::Limited { method, wait_ms } => {
+                write!(
+                    f,
+                    "limited: {method} not sent, {wait_ms} ms until the limit lifts"
+                )
+            }
             Self::Disconnected => f.write_str("session disconnected"),
             Self::Draining => f.write_str("session draining"),
             Self::NotLoggedOn => f.write_str("session not logged on"),
@@ -142,6 +156,19 @@ pub enum OrderFailure {
     Request(RequestError),
     Api(ApiFailure),
     Parse(ParseError),
+    AcceptedUnread {
+        client_id: String,
+        error: ParseError,
+    },
+}
+
+pub(super) fn accepted_unread(
+    client_id: &str,
+) -> impl FnOnce(ParseError) -> OrderFailure + '_ {
+    move |error| OrderFailure::AcceptedUnread {
+        client_id: client_id.to_string(),
+        error,
+    }
 }
 
 impl fmt::Display for OrderFailure {
@@ -150,6 +177,12 @@ impl fmt::Display for OrderFailure {
             Self::Request(e) => write!(f, "request: {e}"),
             Self::Api(e) => write!(f, "api: {e}"),
             Self::Parse(e) => write!(f, "parse: {e}"),
+            Self::AcceptedUnread { client_id, error } => {
+                write!(
+                    f,
+                    "accepted by the venue, answer unread, client id {client_id}: {error}"
+                )
+            }
         }
     }
 }
@@ -177,13 +210,14 @@ impl From<ParseError> for OrderFailure {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CloseAll {
     pub canceled: Vec<OrderReport>,
-    pub remaining: Vec<OrderReport>,
+    pub cancel: Result<(), OrderFailure>,
+    pub remaining: Result<Vec<OrderReport>, OrderFailure>,
     pub attempts: u8,
 }
 
 impl CloseAll {
     pub fn is_clean(&self) -> bool {
-        self.remaining.is_empty()
+        matches!(&self.remaining, Ok(left) if left.is_empty())
     }
 }
 
@@ -193,6 +227,8 @@ pub struct SessionConfig {
     pub venue: String,
     pub request_timeout: Duration,
     pub recv_window_ms: Option<u64>,
+    pub clock_method: String,
+    pub cost: CostTable,
 }
 
 impl SessionConfig {
@@ -202,6 +238,8 @@ impl SessionConfig {
             venue: DEFAULT_VENUE.to_string(),
             request_timeout: REQUEST_TIMEOUT,
             recv_window_ms: None,
+            clock_method: SPOT_CLOCK_METHOD.to_string(),
+            cost: method_cost,
         }
     }
 }
@@ -319,18 +357,23 @@ impl Inner {
         security: Security,
     ) -> Result<ApiResponse, ApiFailure> {
         self.await_sendable().await?;
-        let cost = method_cost(method, &params);
-        penalty_gate(&self.config.venue).wait().await;
-        loop {
-            let admission = lock(&self.budget).admit(&cost, self.venue_time_ms());
-            match admission {
-                Admission::Now => break,
-                Admission::Wait(delay) => tokio::time::sleep(delay).await,
-            }
-        }
+        let cost = (self.config.cost)(method, &params);
+        admit_within(&self.config.venue, self.config.request_timeout, || {
+            lock(&self.budget).admit(&cost, self.venue_time_ms())
+        })
+        .await
+        .map_err(|wait| ApiFailure::Limited {
+            method: method.to_string(),
+            wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        })?;
         self.await_sendable().await?;
         match security {
             Security::Public => {}
+            Security::ApiKey => {
+                if !self.is_authenticated() {
+                    params.insert("apiKey".into(), json!(self.material.api_key.expose()));
+                }
+            }
             Security::Signed => self.sign(&mut params, false),
             Security::Explicit => self.sign(&mut params, true),
         }
@@ -400,7 +443,9 @@ impl Inner {
 
     async fn sync_clock(&self) -> Result<i64, ApiFailure> {
         let before = now_ms() as i64;
-        let result = self.call("time", Map::new(), Security::Public).await?;
+        let result = self
+            .call(&self.config.clock_method, Map::new(), Security::Public)
+            .await?;
         let after = now_ms() as i64;
         let server = result
             .get("serverTime")
@@ -748,14 +793,14 @@ async fn supervise(
 impl ApiSession {
     pub fn connect(
         config: SessionConfig,
-        material: KeyMaterial,
+        material: impl Into<Arc<KeyMaterial>>,
     ) -> (Self, mpsc::Receiver<ApiEvent>) {
         let (event_tx, event_rx) = mpsc::channel(FRAME_DEPTH);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_DEPTH);
         let (state_tx, _) = watch::channel(SessionState::Disconnected);
         let inner = Arc::new(Inner {
-            material: Arc::new(material),
+            material: material.into(),
             config,
             outbound: Mutex::new(out_tx),
             pending: Mutex::default(),
@@ -789,6 +834,10 @@ impl ApiSession {
 
     pub fn state_changes(&self) -> watch::Receiver<SessionState> {
         self.inner.state.subscribe()
+    }
+
+    pub fn is_logged_on(&self) -> bool {
+        self.inner.is_authenticated()
     }
 
     pub fn generation(&self) -> u64 {
@@ -890,6 +939,14 @@ impl ApiSession {
 
     pub fn clock_offset_ms(&self) -> i64 {
         self.inner.clock_offset_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_clock_offset_ms(&self, offset: i64) {
+        self.inner.clock_offset_ms.store(offset, Ordering::Relaxed);
+    }
+
+    pub fn declare_rate_limits(&self, limits: &[RateLimit]) {
+        lock(&self.inner.budget).declare(limits);
     }
 
     pub fn venue_time_ms(&self) -> u64 {
@@ -1020,7 +1077,7 @@ impl ApiSession {
         filters: Option<&SymbolFilters>,
         reference_price: Option<Decimal>,
     ) -> Result<OrderAnswer, OrderFailure> {
-        order.require_client_order_id()?;
+        let client_id = order.require_client_order_id()?;
         if let Some(filters) = filters {
             filters
                 .check(order, reference_price)
@@ -1028,7 +1085,7 @@ impl ApiSession {
         }
         let params = order.params()?;
         let result = self.call("order.place", params, Security::Signed).await?;
-        Ok(OrderAnswer::parse(&result)?)
+        OrderAnswer::parse(&result).map_err(accepted_unread(client_id))
     }
 
     pub async fn test_order(&self, order: &NewOrder) -> Result<Value, OrderFailure> {
@@ -1058,24 +1115,32 @@ impl ApiSession {
         Ok(OrderReport::parse_list(&result)?)
     }
 
-    pub async fn close_all(&self, symbol: &str) -> Result<CloseAll, OrderFailure> {
+    pub async fn close_all(&self, symbol: &str) -> CloseAll {
         let mut canceled = Vec::new();
         let mut attempts = 0u8;
         loop {
             attempts += 1;
-            match self.cancel_all(symbol).await {
-                Ok(reports) => canceled.extend(reports),
+            let cancel = match self.cancel_all(symbol).await {
+                Ok(reports) => {
+                    canceled.extend(reports);
+                    Ok(())
+                }
                 Err(OrderFailure::Api(ApiFailure::Rejected(ref error)))
-                    if error.code == Some(-2011) => {}
-                Err(failure) => return Err(failure),
-            }
-            let remaining = self.open_orders(Some(symbol)).await?;
-            if remaining.is_empty() || attempts >= CLOSE_ALL_ATTEMPTS {
-                return Ok(CloseAll {
+                    if error.code == Some(-2011) =>
+                {
+                    Ok(())
+                }
+                Err(failure) => Err(failure),
+            };
+            let remaining = self.open_orders(Some(symbol)).await;
+            let clean = matches!(&remaining, Ok(left) if left.is_empty());
+            if clean || attempts >= CLOSE_ALL_ATTEMPTS {
+                return CloseAll {
                     canceled,
+                    cancel,
                     remaining,
                     attempts,
-                });
+                };
             }
         }
     }
@@ -1228,23 +1293,6 @@ impl ApiSession {
         Ok(limits)
     }
 
-    pub async fn close_all_symbols(
-        &self,
-    ) -> Result<Vec<(String, CloseAll)>, OrderFailure> {
-        let symbols: BTreeSet<String> = self
-            .open_orders(None)
-            .await?
-            .into_iter()
-            .map(|order| order.symbol)
-            .collect();
-        let mut swept = Vec::new();
-        for symbol in symbols {
-            let outcome = self.close_all(&symbol).await?;
-            swept.push((symbol, outcome));
-        }
-        Ok(swept)
-    }
-
     pub async fn place_order_list(
         &self,
         list: &NewOrderList,
@@ -1263,7 +1311,8 @@ impl ApiSession {
             }
         }
         let result = self.call(list.method(), params, Security::Signed).await?;
-        Ok(OrderListReport::parse(&result)?)
+        let list_id = list.list_client_order_id.as_deref().unwrap_or_default();
+        OrderListReport::parse(&result).map_err(accepted_unread(list_id))
     }
 
     pub async fn cancel_order_list(
@@ -1319,7 +1368,7 @@ impl ApiSession {
         filters: Option<&SymbolFilters>,
         reference_price: Option<Decimal>,
     ) -> Result<SorReport, OrderFailure> {
-        order.require_client_order_id()?;
+        let client_id = order.require_client_order_id()?;
         if let Some(filters) = filters {
             filters
                 .check(order, reference_price)
@@ -1329,7 +1378,7 @@ impl ApiSession {
         let result = self
             .call("sor.order.place", params, Security::Signed)
             .await?;
-        Ok(SorReport::parse(&result)?)
+        SorReport::parse(&result).map_err(accepted_unread(client_id))
     }
 
     pub async fn test_sor_order(&self, order: &NewOrder) -> Result<Value, OrderFailure> {
@@ -1705,6 +1754,16 @@ mod tests {
                                     rejection(&id, 400, -1002, "unauthorized")
                                 } else if params.get("timestamp").is_none() {
                                     rejection(&id, 400, -1102, "timestamp missing")
+                                } else if params["symbol"] == "UNREAD" {
+                                    reply(
+                                        &id,
+                                        json!({
+                                            "symbol": "UNREAD",
+                                            "orderId": 909,
+                                            "clientOrderId": params["newClientOrderId"],
+                                            "status": "NEW"
+                                        }),
+                                    )
                                 } else {
                                     orders_seen += 1;
                                     json!({
@@ -1836,6 +1895,9 @@ mod tests {
                                         ),
                                     ),
                                 }
+                            }
+                            "openOrders.status" if params["symbol"] == "NOREAD" => {
+                                rejection(&id, 400, -1102, "symbol unreadable")
                             }
                             "openOrders.status" => {
                                 let one_open =
@@ -2070,6 +2132,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unread_placing_answer_is_accepted_with_its_client_id() {
+        use crate::framework::private::request::{Side, TimeInForce};
+
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(800);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.logon().await.unwrap();
+        let price = "95".parse::<Decimal>().unwrap();
+        let quantity = "1".parse::<Decimal>().unwrap();
+        let order =
+            NewOrder::limit("UNREAD", Side::Buy, quantity, price, TimeInForce::Gtc)
+                .with_client_order_id("unread-1");
+        match session.place_order(&order, None, None).await.unwrap_err() {
+            OrderFailure::AcceptedUnread { client_id, error } => {
+                assert_eq!(client_id, "unread-1");
+                assert_eq!(error.order_id, Some(909));
+                assert_eq!(error.client_order_id.as_deref(), Some("unread-1"));
+            }
+            other => panic!("expected an unread acceptance, got {other:?}"),
+        }
+        session.drain().await;
+    }
+
+    #[tokio::test]
+    async fn a_budget_wait_beyond_the_timeout_is_a_limited_refusal() {
+        let endpoint = mock_ws_api().await;
+        let mut config = SessionConfig::new(endpoint);
+        config.request_timeout = Duration::from_millis(100);
+        let (session, _events) = ApiSession::connect(config, ed25519_material());
+        session.declare_rate_limits(&[RateLimit {
+            rate_limit_type: "REQUEST_WEIGHT".into(),
+            interval: "DAY".into(),
+            interval_num: 1,
+            limit: 1,
+            count: 0,
+        }]);
+        session
+            .call("time", Map::new(), Security::Public)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let failure = session
+            .call("time", Map::new(), Security::Public)
+            .await
+            .unwrap_err();
+        match failure {
+            ApiFailure::Limited { method, wait_ms } => {
+                assert_eq!(method, "time");
+                assert!(wait_ms > 100);
+            }
+            other => panic!("expected a limited refusal, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        session.drain().await;
+    }
+
+    #[tokio::test]
     async fn the_state_watch_follows_logon_subscription_and_logout() {
         let endpoint = mock_ws_api().await;
         let mut config = SessionConfig::new(endpoint);
@@ -2077,15 +2197,18 @@ mod tests {
         let (session, _events) = ApiSession::connect(config, ed25519_material());
         let mut states = session.state_changes();
         assert_eq!(*states.borrow_and_update(), SessionState::Connected);
+        assert!(!session.is_logged_on());
 
         session.logon().await.unwrap();
         assert_eq!(next_state(&mut states).await, SessionState::LoggedOn);
+        assert!(session.is_logged_on());
         session.subscribe_events(None).await.unwrap();
         assert_eq!(next_state(&mut states).await, SessionState::Subscribed);
         session.unsubscribe_events(None).await.unwrap();
         assert_eq!(next_state(&mut states).await, SessionState::LoggedOn);
         session.logout().await.unwrap();
         assert_eq!(next_state(&mut states).await, SessionState::Connected);
+        assert!(!session.is_logged_on());
 
         let mut account = AccountState::default();
         let snapshot = session.account_status(true).await.unwrap();
@@ -2378,20 +2501,30 @@ mod tests {
         let (session, _events) = ApiSession::connect(config, ed25519_material());
         session.logon().await.unwrap();
 
-        let clean = session.close_all("CLEAN").await.unwrap();
+        let clean = session.close_all("CLEAN").await;
         assert_eq!(clean.attempts, 1);
         assert_eq!(clean.canceled.len(), 2);
-        assert!(clean.is_clean());
+        assert!(clean.cancel.is_ok() && clean.is_clean());
 
-        let residual = session.close_all("RESIDUAL").await.unwrap();
+        let residual = session.close_all("RESIDUAL").await;
         assert_eq!(residual.attempts, 2);
         assert_eq!(residual.canceled.len(), 4);
         assert!(residual.is_clean());
 
-        let empty = session.close_all("EMPTY").await.unwrap();
+        let empty = session.close_all("EMPTY").await;
         assert_eq!(empty.attempts, 1);
         assert!(empty.canceled.is_empty());
-        assert!(empty.is_clean());
+        assert!(empty.cancel.is_ok() && empty.is_clean());
+
+        let unread = session.close_all("NOREAD").await;
+        assert_eq!(unread.attempts, CLOSE_ALL_ATTEMPTS);
+        assert_eq!(unread.canceled.len(), 4);
+        assert!(unread.cancel.is_ok());
+        assert!(matches!(
+            unread.remaining,
+            Err(OrderFailure::Api(ApiFailure::Rejected(_)))
+        ));
+        assert!(!unread.is_clean());
         session.drain().await;
     }
 
@@ -2992,10 +3125,8 @@ mod tests {
         assert!(rules.is_trading() && rules.amend_allowed && rules.oco_allowed);
         assert_eq!(rules.filters.max_num_orders, Some(200));
         let tick = rules.filters.price.as_ref().unwrap();
-        assert_eq!(
-            tick.floor("100.456".parse().unwrap()),
-            Some("100.45".parse().unwrap())
-        );
+        assert!(tick.check("100.45".parse().unwrap()).is_ok());
+        assert!(tick.check("100.456".parse().unwrap()).is_err());
         assert!(!session.budget().is_empty());
         let both = session.symbols_info(&["BTCUSDT", "ETHUSDT"]).await.unwrap();
         assert_eq!(both.len(), 2);
@@ -3048,19 +3179,12 @@ mod tests {
                 && window.key.interval == crate::framework::private::budget::Interval::Day
         });
         assert_eq!(daily.unwrap().used, 4043);
-
-        let swept = session.close_all_symbols().await.unwrap();
-        assert_eq!(swept.len(), 1);
-        assert_eq!(swept[0].0, "BTCUSDT");
-        assert_eq!(swept[0].1.attempts, CLOSE_ALL_ATTEMPTS);
-        assert!(!swept[0].1.is_clean());
         session.drain().await;
     }
 
     #[tokio::test]
     async fn order_lists_round_trip_through_the_venue_api() {
         use crate::framework::private::lists::{ListOrderStatus, ListStatusType};
-        use crate::framework::private::own::OwnOrders;
         use crate::framework::private::request::{
             OrderKind, ResponseType, Side, TimeInForce,
         };
@@ -3097,13 +3221,16 @@ mod tests {
         );
 
         let oco = nameless.with_list_client_order_id("list-1");
-        let mut own = OwnOrders::new();
-        for order in oco.orders() {
-            let id = order.require_client_order_id().unwrap();
-            let mut tracked = OwnOrder::intended(order.clone(), id);
-            tracked.mark_sent();
-            own.insert(tracked);
-        }
+        let mut own: Vec<OwnOrder> = oco
+            .orders()
+            .into_iter()
+            .map(|order| {
+                let id = order.require_client_order_id().unwrap();
+                let mut tracked = OwnOrder::intended(order.clone(), id);
+                tracked.mark_sent();
+                tracked
+            })
+            .collect();
         let placed = session.place_order_list(&oco, None, None).await.unwrap();
         assert_eq!(placed.order_list_id, 77);
         assert_eq!(placed.contingency_type, "OCO");
@@ -3111,9 +3238,16 @@ mod tests {
         assert_eq!(placed.list_status_type, ListStatusType::ExecStarted);
         assert_eq!(placed.orders[0].client_order_id, "above-1");
         assert_eq!(placed.orders[1].client_order_id, "below-1");
-        assert_eq!(own.apply_list(&placed), 2);
-        assert_eq!(own.get("above-1").unwrap().state, OwnOrderState::Resting);
-        assert_eq!(own.get("below-1").unwrap().order_id, Some(101));
+        for answer in &placed.order_reports {
+            let tracked = own
+                .iter_mut()
+                .find(|order| order.client_order_id == answer.client_order_id())
+                .unwrap();
+            tracked.apply_answer(answer);
+        }
+        assert_eq!(own[0].client_order_id, "above-1");
+        assert_eq!(own[0].state, OwnOrderState::Resting);
+        assert_eq!(own[1].order_id, Some(101));
 
         let filters = session.symbol_info("BTCUSDT").await.unwrap().filters;
         let mut off_tick = take.clone();
@@ -3281,6 +3415,7 @@ mod tests {
 
         session.logout().await.unwrap();
         assert_eq!(session.state(), SessionState::Subscribed);
+        assert!(!session.is_logged_on());
         let signed = session
             .call("order.place", order_params("BTCUSDT"), Security::Signed)
             .await

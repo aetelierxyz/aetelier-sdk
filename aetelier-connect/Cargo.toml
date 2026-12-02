@@ -39,6 +39,11 @@ path = "examples/private_smoke.rs"
 required-features = ["private"]
 
 [[example]]
+name = "private_futures_smoke"
+path = "examples/private_futures_smoke.rs"
+required-features = ["private"]
+
+[[example]]
 name = "framework_live"
 path = "examples/framework_live/framework_live.rs"
 
