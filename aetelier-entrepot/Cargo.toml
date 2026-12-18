@@ -5,12 +5,14 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Object-store transport for aetelier collectors: signed S3 access, listing, retrieval, and archive codecs"
+readme = "README.md"
 homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-keywords = ["crypto", "exchange", "market-data", "orderbook", "trading"]
+documentation = "https://aetelier.xyz/docs/sdk/"
+keywords = ["s3", "object-storage", "market-data"]
 categories = ["asynchronous", "finance", "network-programming"]
-publish = false
+publish = true
 
 [lib]
 name = "aetelier_entrepot"
