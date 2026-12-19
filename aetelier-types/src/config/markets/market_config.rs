@@ -47,7 +47,7 @@
 //! dir = "datasets/collected/bybit/market_snapshots"
 //! ```
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "std")]
 use std::path::{Path, PathBuf};
@@ -102,7 +102,8 @@ pub struct SymbolSection {
 }
 
 /// `[update_frequency]` — grid spacing expressed as value + unit.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct UpdateFrequency {
     /// Numeric part of the frequency (e.g. `100`).
     pub value: u64,
@@ -401,7 +402,8 @@ fn default_ob_depth() -> usize {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Which event type drives the synchronization grid clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum SyncMode {
     /// Orderbook updates advance the grid.
     #[serde(rename = "on_orderbook")]
@@ -420,13 +422,14 @@ pub enum SyncMode {
 }
 
 /// Time unit for [`UpdateFrequency`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum TimeUnit {
     /// Nanoseconds.
     #[serde(alias = "nanos", alias = "ns", alias = "nanoseconds")]
     Nanos,
     /// Microseconds.
-    #[serde(alias = "micros", alias = "us", alias = "microseconds")]
+    #[serde(alias = "micros", alias = "us", alias = "µs", alias = "microseconds")]
     Micros,
     /// Milliseconds.
     #[serde(alias = "millis", alias = "ms", alias = "milliseconds")]
@@ -674,6 +677,116 @@ mod time_unit_tests {
             assert_eq!(f.unit, want, "{raw}");
         }
         assert!(toml::from_str::<Freq>("unit = \"fortnights\"").is_err());
+    }
+}
+
+#[cfg(test)]
+mod wire_name_tests {
+    use super::{SyncMode, TimeUnit};
+
+    const SYNC_MODES: [(SyncMode, &str); 5] = [
+        (SyncMode::OnOrderbook, "on_orderbook"),
+        (SyncMode::OnTrade, "on_trade"),
+        (SyncMode::OnLiquidation, "on_liquidation"),
+        (SyncMode::OnTime, "on_time"),
+        (SyncMode::OnSlot, "on_slot"),
+    ];
+
+    const TIME_UNITS: [(TimeUnit, &str); 4] = [
+        (TimeUnit::Nanos, "Nanos"),
+        (TimeUnit::Micros, "Micros"),
+        (TimeUnit::Millis, "Millis"),
+        (TimeUnit::Secs, "Secs"),
+    ];
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Wrap<T> {
+        v: T,
+    }
+
+    #[test]
+    fn sync_mode_round_trips_json_and_toml() {
+        for (mode, wire) in SYNC_MODES {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<SyncMode>(&json).unwrap(), mode);
+            let toml_text = toml::to_string(&Wrap { v: mode }).unwrap();
+            assert_eq!(toml_text.trim(), format!("v = \"{wire}\""));
+            assert_eq!(
+                toml::from_str::<Wrap<SyncMode>>(&toml_text).unwrap().v,
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn time_unit_round_trips_json_and_toml() {
+        for (unit, wire) in TIME_UNITS {
+            let json = serde_json::to_string(&unit).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<TimeUnit>(&json).unwrap(), unit);
+            let toml_text = toml::to_string(&Wrap { v: unit }).unwrap();
+            assert_eq!(toml_text.trim(), format!("v = \"{wire}\""));
+            assert_eq!(
+                toml::from_str::<Wrap<TimeUnit>>(&toml_text).unwrap().v,
+                unit
+            );
+        }
+    }
+
+    #[test]
+    fn time_unit_display_parses_back() {
+        for (unit, _) in TIME_UNITS {
+            let shown = unit.to_string();
+            let json = serde_json::to_string(&shown).unwrap();
+            assert_eq!(
+                serde_json::from_str::<TimeUnit>(&json).unwrap(),
+                unit,
+                "{shown}"
+            );
+            let toml_text = format!("v = \"{shown}\"");
+            assert_eq!(
+                toml::from_str::<Wrap<TimeUnit>>(&toml_text).unwrap().v,
+                unit,
+                "{shown}"
+            );
+        }
+    }
+
+    #[cfg(feature = "schemars")]
+    #[test]
+    fn sync_mode_schema_lists_exactly_the_wire_names() {
+        fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::String(s)) = map.get("const") {
+                        out.push(s.clone());
+                    }
+                    if let Some(serde_json::Value::Array(items)) = map.get("enum") {
+                        out.extend(
+                            items.iter().filter_map(|i| i.as_str().map(str::to_owned)),
+                        );
+                    }
+                    for (key, child) in map {
+                        if key != "const" && key != "enum" {
+                            collect(child, out);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|i| collect(i, out))
+                }
+                _ => {}
+            }
+        }
+        let schema = schemars::schema_for!(SyncMode);
+        let mut names = Vec::new();
+        collect(schema.as_value(), &mut names);
+        names.sort();
+        let mut want: Vec<String> =
+            SYNC_MODES.iter().map(|(_, w)| (*w).to_owned()).collect();
+        want.sort();
+        assert_eq!(names, want);
     }
 }
 
