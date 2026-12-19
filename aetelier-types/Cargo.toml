@@ -1,6 +1,6 @@
 [package]
 name = "aetelier-types"
-version = "0.1.4"
+version = "0.1.5"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,9 @@ license.workspace = true
 keywords = ["crypto", "exchange", "market-data", "orderbook", "trading"]
 categories = ["data-structures", "finance"]
 publish = true
+
+[package.metadata.docs.rs]
+features = ["schemars"]
 
 [package.metadata.cargo-machete]
 ignored = ["getrandom"]
@@ -84,6 +87,10 @@ path = "tests/types/temporal/test_resolutions.rs"
 [[test]]
 name = "test_market_config"
 path = "tests/types/config/test_market_config.rs"
+
+[[test]]
+name = "test_wire_names"
+path = "tests/types/config/test_wire_names.rs"
 
 [[test]]
 name = "test_serde_roundtrip"
