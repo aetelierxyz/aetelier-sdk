@@ -103,6 +103,9 @@ pub struct DefaultsSection {
     /// Grid ticks before flushing to Parquet.
     pub flush_threshold: usize,
     /// Grid spacing (value + unit).
+    #[serde(
+        deserialize_with = "crate::config::markets::market_config::deserialize_grid_update_frequency"
+    )]
     pub update_frequency: UpdateFrequency,
     /// Which data feeds to subscribe to.
     pub datatypes: DataTypesSection,

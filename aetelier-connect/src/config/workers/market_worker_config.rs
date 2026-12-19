@@ -13,7 +13,8 @@ use super::common::{
     CommonWorkerFields, ManifestMetadata, OutputSinkConfig, ReconnectSection,
 };
 use aetelier_types::config::markets::market_config::{
-    DataTypesSection, MarketSnapshotConfig, SyncMode, UpdateFrequency,
+    DataTypesSection, GridFrequency, MarketSnapshotConfig, SyncMode, UpdateFrequency,
+    ZeroGridFrequency,
 };
 use aetelier_types::exchanges::{Exchange, MarketType, VenueEnvironment};
 use aetelier_types::onchain::{Chain, ChainAddress, Commitment};
@@ -223,7 +224,7 @@ pub struct SyncSection {
     /// Which event drives the grid clock.
     pub sync_mode: SyncMode,
     /// Grid spacing (value + unit).
-    pub update_frequency: UpdateFrequency,
+    pub update_frequency: GridFrequency,
     /// Grid ticks before flushing / emitting a batch.
     pub flush_threshold: usize,
 }
@@ -305,12 +306,12 @@ pub struct MarketWorkerConfig {
 impl MarketWorkerConfig {
     /// Create from a legacy [`MarketSnapshotConfig`] with a channel-only
     /// sink.  Used for backward compatibility.
-    pub fn from_legacy(cfg: &MarketSnapshotConfig) -> Self {
-        Self {
+    pub fn from_legacy(cfg: &MarketSnapshotConfig) -> Result<Self, ZeroGridFrequency> {
+        Ok(Self {
             common: CommonWorkerFields::from(cfg),
             sync: SyncSection {
                 sync_mode: cfg.symbol.sync_mode,
-                update_frequency: cfg.update_frequency.clone(),
+                update_frequency: GridFrequency::try_from(cfg.update_frequency.clone())?,
                 flush_threshold: cfg.pipeline.flush_threshold,
             },
             output: vec![OutputSinkConfig::Channel],
@@ -320,7 +321,7 @@ impl MarketWorkerConfig {
             transport: TransportKind::default(),
             entrepot: None,
             grpc: None,
-        }
+        })
     }
 
     pub fn admit(&self) -> Result<(), ConnectError> {
@@ -751,7 +752,7 @@ impl MarketWorkerManifest {
             },
             sync: SyncSection {
                 sync_mode: entry.sync_mode.unwrap_or(d.sync.sync_mode),
-                update_frequency: d.sync.update_frequency.clone(),
+                update_frequency: d.sync.update_frequency,
                 flush_threshold: d.sync.flush_threshold,
             },
             output: entry.output.clone().unwrap_or_else(|| d.output.clone()),
@@ -2026,6 +2027,30 @@ end = "2023-09-16""#;
         let configs = manifest.resolve_admitted().unwrap();
         assert_eq!(configs.len(), 2);
         assert!(configs.iter().all(|c| c.common.symbol == "BTCUSDT"));
+    }
+
+    #[test]
+    fn a_zero_emission_delay_parses_as_no_hold_back() {
+        let toml = format!(
+            "{MINIMAL_MARKET_TOML}\n[collect.emission_delay]\nvalue = 0\nunit = \"Millis\"\n"
+        );
+        let config = resolve(&toml);
+        assert_eq!(
+            config
+                .emission_delay
+                .as_ref()
+                .map(UpdateFrequency::as_micros),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_zero_sync_grid_is_refused() {
+        let toml = MINIMAL_MARKET_TOML.replace("value = 100", "value = 0");
+        let err = MarketWorkerManifest::from_str(&toml).unwrap_err();
+        assert!(err.to_string().contains("at least 1"), "{err}");
+        let config = resolve(MINIMAL_MARKET_TOML);
+        assert_eq!(config.sync.period_us(), 100_000);
     }
 
     #[test]

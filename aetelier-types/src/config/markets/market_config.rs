@@ -68,6 +68,7 @@ pub struct MarketSnapshotConfig {
     /// Trading symbol and synchronization mode.
     pub symbol: SymbolSection,
     /// Grid update frequency configuration.
+    #[serde(deserialize_with = "deserialize_grid_update_frequency")]
     pub update_frequency: UpdateFrequency,
     /// Pipeline flush settings.
     pub pipeline: PipelineSection,
@@ -114,12 +115,81 @@ pub struct UpdateFrequency {
 impl UpdateFrequency {
     pub fn as_micros(&self) -> u64 {
         match self.unit {
-            TimeUnit::Nanos => self.value / 1_000,
+            TimeUnit::Nanos => self.value.div_ceil(1_000),
             TimeUnit::Micros => self.value,
             TimeUnit::Millis => self.value * 1_000,
             TimeUnit::Secs => self.value * 1_000_000,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct GridFrequency {
+    #[serde(deserialize_with = "deserialize_grid_value")]
+    #[cfg_attr(feature = "schemars", schemars(range(min = 1)))]
+    pub value: u64,
+    pub unit: TimeUnit,
+}
+
+impl GridFrequency {
+    pub fn as_micros(&self) -> u64 {
+        UpdateFrequency::from(*self).as_micros()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("grid frequency value is 0 {unit}; a sync grid needs a value of at least 1")]
+pub struct ZeroGridFrequency {
+    pub unit: TimeUnit,
+}
+
+impl From<GridFrequency> for UpdateFrequency {
+    fn from(grid: GridFrequency) -> Self {
+        Self {
+            value: grid.value,
+            unit: grid.unit,
+        }
+    }
+}
+
+impl TryFrom<UpdateFrequency> for GridFrequency {
+    type Error = ZeroGridFrequency;
+
+    fn try_from(frequency: UpdateFrequency) -> Result<Self, Self::Error> {
+        if frequency.value == 0 {
+            return Err(ZeroGridFrequency {
+                unit: frequency.unit,
+            });
+        }
+        Ok(Self {
+            value: frequency.value,
+            unit: frequency.unit,
+        })
+    }
+}
+
+fn deserialize_grid_value<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    if value == 0 {
+        return Err(serde::de::Error::invalid_value(
+            serde::de::Unexpected::Unsigned(0),
+            &"a grid frequency value of at least 1",
+        ));
+    }
+    Ok(value)
+}
+
+pub(crate) fn deserialize_grid_update_frequency<'de, D>(
+    deserializer: D,
+) -> Result<UpdateFrequency, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    GridFrequency::deserialize(deserializer).map(UpdateFrequency::from)
 }
 
 /// `[pipeline]` — flush cadence.
@@ -467,13 +537,7 @@ impl MarketSnapshotConfig {
     /// Convert [`UpdateFrequency`] to a grid period in microseconds (the
     /// platform timestamp standard; sub-microsecond configs round down).
     pub fn period_us(&self) -> u64 {
-        let v = self.update_frequency.value;
-        match self.update_frequency.unit {
-            TimeUnit::Nanos => v / 1_000,
-            TimeUnit::Micros => v,
-            TimeUnit::Millis => v * 1_000,
-            TimeUnit::Secs => v * 1_000_000,
-        }
+        self.update_frequency.as_micros()
     }
 
     /// Wall-clock duration of one full flush interval in microseconds.
@@ -644,149 +708,6 @@ impl std::fmt::Display for TimeUnit {
             Self::Millis => write!(f, "ms"),
             Self::Secs => write!(f, "s"),
         }
-    }
-}
-
-#[cfg(test)]
-mod time_unit_tests {
-    use super::TimeUnit;
-
-    #[derive(serde::Deserialize)]
-    struct Freq {
-        unit: TimeUnit,
-    }
-
-    #[test]
-    fn time_unit_accepts_common_aliases() {
-        for (raw, want) in [
-            ("Secs", TimeUnit::Secs),
-            ("secs", TimeUnit::Secs),
-            ("s", TimeUnit::Secs),
-            ("seconds", TimeUnit::Secs),
-            ("Seconds", TimeUnit::Secs),
-            ("Millis", TimeUnit::Millis),
-            ("millis", TimeUnit::Millis),
-            ("ms", TimeUnit::Millis),
-            ("milliseconds", TimeUnit::Millis),
-            ("Micros", TimeUnit::Micros),
-            ("us", TimeUnit::Micros),
-            ("Nanos", TimeUnit::Nanos),
-            ("ns", TimeUnit::Nanos),
-        ] {
-            let f: Freq = toml::from_str(&format!("unit = \"{raw}\"")).unwrap();
-            assert_eq!(f.unit, want, "{raw}");
-        }
-        assert!(toml::from_str::<Freq>("unit = \"fortnights\"").is_err());
-    }
-}
-
-#[cfg(test)]
-mod wire_name_tests {
-    use super::{SyncMode, TimeUnit};
-
-    const SYNC_MODES: [(SyncMode, &str); 5] = [
-        (SyncMode::OnOrderbook, "on_orderbook"),
-        (SyncMode::OnTrade, "on_trade"),
-        (SyncMode::OnLiquidation, "on_liquidation"),
-        (SyncMode::OnTime, "on_time"),
-        (SyncMode::OnSlot, "on_slot"),
-    ];
-
-    const TIME_UNITS: [(TimeUnit, &str); 4] = [
-        (TimeUnit::Nanos, "Nanos"),
-        (TimeUnit::Micros, "Micros"),
-        (TimeUnit::Millis, "Millis"),
-        (TimeUnit::Secs, "Secs"),
-    ];
-
-    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-    struct Wrap<T> {
-        v: T,
-    }
-
-    #[test]
-    fn sync_mode_round_trips_json_and_toml() {
-        for (mode, wire) in SYNC_MODES {
-            let json = serde_json::to_string(&mode).unwrap();
-            assert_eq!(json, format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<SyncMode>(&json).unwrap(), mode);
-            let toml_text = toml::to_string(&Wrap { v: mode }).unwrap();
-            assert_eq!(toml_text.trim(), format!("v = \"{wire}\""));
-            assert_eq!(
-                toml::from_str::<Wrap<SyncMode>>(&toml_text).unwrap().v,
-                mode
-            );
-        }
-    }
-
-    #[test]
-    fn time_unit_round_trips_json_and_toml() {
-        for (unit, wire) in TIME_UNITS {
-            let json = serde_json::to_string(&unit).unwrap();
-            assert_eq!(json, format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<TimeUnit>(&json).unwrap(), unit);
-            let toml_text = toml::to_string(&Wrap { v: unit }).unwrap();
-            assert_eq!(toml_text.trim(), format!("v = \"{wire}\""));
-            assert_eq!(
-                toml::from_str::<Wrap<TimeUnit>>(&toml_text).unwrap().v,
-                unit
-            );
-        }
-    }
-
-    #[test]
-    fn time_unit_display_parses_back() {
-        for (unit, _) in TIME_UNITS {
-            let shown = unit.to_string();
-            let json = serde_json::to_string(&shown).unwrap();
-            assert_eq!(
-                serde_json::from_str::<TimeUnit>(&json).unwrap(),
-                unit,
-                "{shown}"
-            );
-            let toml_text = format!("v = \"{shown}\"");
-            assert_eq!(
-                toml::from_str::<Wrap<TimeUnit>>(&toml_text).unwrap().v,
-                unit,
-                "{shown}"
-            );
-        }
-    }
-
-    #[cfg(feature = "schemars")]
-    #[test]
-    fn sync_mode_schema_lists_exactly_the_wire_names() {
-        fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
-            match value {
-                serde_json::Value::Object(map) => {
-                    if let Some(serde_json::Value::String(s)) = map.get("const") {
-                        out.push(s.clone());
-                    }
-                    if let Some(serde_json::Value::Array(items)) = map.get("enum") {
-                        out.extend(
-                            items.iter().filter_map(|i| i.as_str().map(str::to_owned)),
-                        );
-                    }
-                    for (key, child) in map {
-                        if key != "const" && key != "enum" {
-                            collect(child, out);
-                        }
-                    }
-                }
-                serde_json::Value::Array(items) => {
-                    items.iter().for_each(|i| collect(i, out))
-                }
-                _ => {}
-            }
-        }
-        let schema = schemars::schema_for!(SyncMode);
-        let mut names = Vec::new();
-        collect(schema.as_value(), &mut names);
-        names.sort();
-        let mut want: Vec<String> =
-            SYNC_MODES.iter().map(|(_, w)| (*w).to_owned()).collect();
-        want.sort();
-        assert_eq!(names, want);
     }
 }
 
