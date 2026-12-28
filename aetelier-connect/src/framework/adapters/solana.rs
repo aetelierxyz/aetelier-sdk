@@ -24,7 +24,7 @@ use crate::framework::onchain::WatchedAddress;
 use crate::framework::registry::{
     ExchangeAdapter, ExchangeProfile, ReplayFrame, TaskExit,
 };
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 
 pub const SOLANA_EMISSION_DELAY_US: u64 = 2_000_000;
 
@@ -154,6 +154,7 @@ impl ExchangeAdapter for SolanaAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -162,6 +163,7 @@ impl ExchangeAdapter for SolanaAdapter {
         self.spawn_env(
             VenueEnvironment::Production,
             symbols,
+            pairs,
             declared,
             tx,
             shutdown,
@@ -173,6 +175,7 @@ impl ExchangeAdapter for SolanaAdapter {
         &self,
         _environment: VenueEnvironment,
         symbols: Vec<String>,
+        _pairs: ConfiguredPairs,
         _declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -278,6 +281,7 @@ mod tests {
             .spawn_env(
                 environment,
                 symbols.iter().map(|symbol| symbol.to_string()).collect(),
+                ConfiguredPairs::default(),
                 transactions(),
                 tx,
                 shutdown,
@@ -332,6 +336,7 @@ mod tests {
         let exit = SOLANA
             .spawn(
                 vec![JUPITER_V6.to_string()],
+                ConfiguredPairs::default(),
                 transactions(),
                 tx,
                 shutdown,
@@ -376,6 +381,7 @@ mod tests {
         let handle = adapter.spawn_env(
             VenueEnvironment::Testnet,
             vec![JUPITER_V6.to_string()],
+            ConfiguredPairs::default(),
             transactions(),
             tx,
             shutdown,

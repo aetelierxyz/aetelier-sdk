@@ -34,7 +34,7 @@ use crate::framework::protocol::{
     ControlAction, FrameCodec, Heartbeat, Prepared, ProtocolHooks,
 };
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::htx::decoder::HtxDecoder;
 use crate::sources::htx::events::HtxWssEvent;
 use crate::sources::htx::responses::orderbooks::{HtxLevel, HtxMbpTick};
@@ -174,6 +174,7 @@ impl ProtocolHooks for HtxHooks {
 #[derive(Default)]
 pub struct HtxNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl HtxNormalizer {
@@ -228,7 +229,7 @@ impl Normalizer for HtxNormalizer {
                     self.metrics.add_dropped_frames(1);
                     return Vec::new();
                 };
-                let Some(pair) = HTX_CODEC.decode(sym) else {
+                let Some(pair) = self.pairs.decode(&HTX_CODEC, sym) else {
                     tracing::warn!(symbol = %sym, "htx.trade.bad_symbol");
                     self.metrics.add_dropped_frames(1);
                     return Vec::new();
@@ -323,6 +324,7 @@ impl ExchangeAdapter for HtxAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -336,6 +338,7 @@ impl ExchangeAdapter for HtxAdapter {
             declared,
             HtxNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -360,13 +363,15 @@ impl ExchangeAdapter for HtxAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = HtxNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match HtxDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),
@@ -525,6 +530,7 @@ mod tests {
         };
         let evs = HtxNormalizer {
             metrics: SourceMetrics::default(),
+            ..Default::default()
         }
         .normalize(ev);
         let seqs: Vec<Option<u64>> = evs

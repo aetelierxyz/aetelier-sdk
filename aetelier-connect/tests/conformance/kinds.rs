@@ -1737,6 +1737,7 @@ fn stream_models_never_reach_replay_frame() {
         fn spawn(
             &self,
             _symbols: Vec<String>,
+            _pairs: aetelier_connect::framework::ConfiguredPairs,
             _declared: DeclaredSet,
             _tx: tokio::sync::mpsc::Sender<DomainEvent>,
             _shutdown: tokio::sync::watch::Receiver<bool>,

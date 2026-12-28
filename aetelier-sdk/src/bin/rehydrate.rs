@@ -27,6 +27,7 @@
     )
 )]
 
+use aetelier_connect::config::workers::CommonWorkerFields;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -44,6 +45,10 @@ struct Args {
     /// Venue wire symbol (e.g. BTCUSDT, btc_mxn, BTC-USD).
     #[arg(long)]
     symbol: String,
+    #[arg(long, requires = "quote")]
+    base: Option<String>,
+    #[arg(long, requires = "base")]
+    quote: Option<String>,
 }
 
 #[tokio::main]
@@ -60,17 +65,24 @@ async fn main() -> anyhow::Result<()> {
             args.exchange
         );
     };
-    let adapter = aetelier_connect::framework::registry::registry()
-        .get(args.exchange.as_str())
-        .copied()
-        .ok_or_else(|| anyhow::anyhow!("unknown venue '{}'", args.exchange))?;
-    let pair = adapter
-        .profile()
-        .symbol_codec
-        .decode(&args.symbol)
-        .ok_or_else(|| {
-            anyhow::anyhow!("cannot decode symbol {} for {}", args.symbol, args.exchange)
-        })?;
+    let worker = CommonWorkerFields {
+        exchange: args.exchange.clone(),
+        symbol: args.symbol.clone(),
+        base: args.base,
+        quote: args.quote,
+        market_type: Default::default(),
+        environment: Default::default(),
+        datatypes: Default::default(),
+        channel_capacity: None,
+        staleness_timeout_secs: None,
+        gap_threshold_secs: None,
+        reconnect: None,
+    };
+    let instrument = worker.instrument()?;
+    let pair = instrument
+        .as_pair()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("venue '{}' has no pairs", args.exchange))?;
 
     let report = aetelier_io::rehydrate::rehydrate_trades_dir(
         &args.trades_dir,

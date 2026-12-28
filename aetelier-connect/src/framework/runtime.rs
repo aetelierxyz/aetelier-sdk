@@ -30,7 +30,7 @@ use super::model::{
 };
 use super::rest::RestSnapshot;
 use super::slotbook::{SlotGap, SlotTick};
-use super::symbol::SymbolCodec;
+use super::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::synchronizers::capture_levels;
 use aetelier_types::config::markets::market_config::{DeclaredDatatype, DeclaredSet};
 
@@ -136,6 +136,7 @@ struct PairBook {
 pub struct SourceRuntime {
     exchange: String,
     codec: SymbolCodec,
+    pairs: ConfiguredPairs,
     needs_rest: bool,
     seeds_out_of_band: bool,
     declared: DeclaredSet,
@@ -178,6 +179,28 @@ impl SourceRuntime {
         metrics: SourceMetrics,
         declared: DeclaredSet,
     ) -> Self {
+        Self::with_pairs(
+            exchange,
+            codec,
+            ConfiguredPairs::default(),
+            wire_symbols,
+            model,
+            recovery,
+            metrics,
+            declared,
+        )
+    }
+
+    pub fn with_pairs(
+        exchange: impl Into<String>,
+        codec: SymbolCodec,
+        pairs: ConfiguredPairs,
+        wire_symbols: Vec<String>,
+        model: ReconstructionModel,
+        recovery: RecoveryAction,
+        metrics: SourceMetrics,
+        declared: DeclaredSet,
+    ) -> Self {
         let book_active = declared.contains(DeclaredDatatype::Orderbook);
         let needs_rest = model.needs_rest() && book_active;
         let seeds_out_of_band = model.seeds_out_of_band() && book_active;
@@ -186,7 +209,7 @@ impl SourceRuntime {
         let mut tracked = HashSet::new();
         for wire in wire_symbols {
             if !model.reconstructs_books() {
-                match codec.decode_instrument(&wire) {
+                match pairs.decode_instrument(&codec, &wire) {
                     Some(instrument) => {
                         tracked.insert(instrument);
                     }
@@ -196,7 +219,7 @@ impl SourceRuntime {
                 }
                 continue;
             }
-            let Some(pair) = codec.decode(&wire) else {
+            let Some(pair) = pairs.decode(&codec, &wire) else {
                 tracing::warn!(symbol = %wire, "runtime.symbol_undecodable_skipped");
                 continue;
             };
@@ -228,6 +251,7 @@ impl SourceRuntime {
         Self {
             exchange: exchange.into(),
             codec,
+            pairs,
             needs_rest,
             seeds_out_of_band,
             declared,
@@ -515,7 +539,7 @@ impl SourceRuntime {
                     }
                     return Ok(false);
                 }
-                let Some(pair) = self.codec.decode(&delta.symbol) else {
+                let Some(pair) = self.pairs.decode(&self.codec, &delta.symbol) else {
                     return Ok(false);
                 };
                 // Stamp the canonical pair symbol so the book's symbol check

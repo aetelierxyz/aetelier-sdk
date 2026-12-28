@@ -253,6 +253,13 @@ impl TradingPair {
         }
     }
 
+    pub fn to_wire_symbol(&self, exchange: Exchange) -> String {
+        match exchange {
+            Exchange::Binance => format!("{}{}", self.base, self.quote),
+            _ => self.to_exchange_symbol(exchange),
+        }
+    }
+
     /// Normalized lowercase, separator-free form for cross-exchange comparison.
     ///
     /// `SOL/USDT`, `SOLUSDT`, `SOL-USDT` all produce `"solusdt"`.

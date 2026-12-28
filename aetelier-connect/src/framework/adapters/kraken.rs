@@ -20,7 +20,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::kraken::decoder::KrakenDecoder;
 use crate::sources::kraken::events::KrakenWssEvent;
 use crate::sources::kraken::responses::orderbooks::KrakenBookResponse;
@@ -95,6 +95,7 @@ impl ProtocolHooks for KrakenHooks {
 #[derive(Default)]
 pub struct KrakenNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl KrakenNormalizer {
@@ -122,7 +123,7 @@ impl Normalizer for KrakenNormalizer {
             // rather than only the first (no head-drop).
             KrakenWssEvent::TradeData(trades) => trades
                 .into_iter()
-                .filter_map(|t| normalize_trade(t, &self.metrics))
+                .filter_map(|t| normalize_trade(t, &self.pairs, &self.metrics))
                 .collect(),
         }
     }
@@ -131,8 +132,12 @@ impl Normalizer for KrakenNormalizer {
 /// Map one decoded Kraken trade print to a `DomainEvent::Trade`. Pair is decoded
 /// via the venue `SymbolCodec` (`"BTC/USD"` → `BTC`/`USD`); price/qty arrive as
 /// JSON floats already. Every dropped print bumps `dropped_frames`.
-fn normalize_trade(t: KrakenTradeData, metrics: &SourceMetrics) -> Option<DomainEvent> {
-    let Some(pair) = KRAKEN_CODEC.decode(&t.symbol) else {
+fn normalize_trade(
+    t: KrakenTradeData,
+    pairs: &ConfiguredPairs,
+    metrics: &SourceMetrics,
+) -> Option<DomainEvent> {
+    let Some(pair) = pairs.decode(&KRAKEN_CODEC, &t.symbol) else {
         tracing::warn!(symbol = %t.symbol, "kraken.trade.bad_symbol");
         metrics.add_dropped_frames(1);
         return None;
@@ -210,6 +215,7 @@ impl ExchangeAdapter for KrakenAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -221,6 +227,7 @@ impl ExchangeAdapter for KrakenAdapter {
             declared,
             KrakenNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -244,13 +251,15 @@ impl ExchangeAdapter for KrakenAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = KrakenNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match KrakenDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

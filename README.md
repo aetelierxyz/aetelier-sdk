@@ -106,6 +106,17 @@ Thirteen venues run the same certified framework path — twelve spot plus hyper
 
 **Last integration checkpoint: 2026-08-05** — the capture date of the newest venue's conformance fixture (hyperliquid, cycle #5). `Protocol` is the venue's pinned wire revision: a bump the venue ships that this repo has not adopted fails at boot rather than decoding wrong. `Book model` is the reconstruction the adapter declares — full-refresh snapshots, sequence-validated deltas, checksum-validated deltas, or per-order L3.
 
+A worker names its instrument by `base` and `quote`, by `symbol` in the venue's spelling, or by both, where `symbol` is what the venue is asked for and `base` and `quote` are the pair every row carries:
+
+```toml
+[[workers]]
+exchange = "okx"
+base = "USDT"
+quote = "BRL"
+```
+
+With `symbol` alone the pair is read from its separator. A venue that joins both codes (`BNBUSD`) has none, so the split is a guess, logged as a warning; set `base` and `quote` there. `framework::instruments::list_instruments` returns every market a venue lists with its wire symbol, pair, status and whether it trades.
+
 ### On-chain
 
 | Venue | Market | Protocol | Datatype | Book model |

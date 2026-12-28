@@ -72,7 +72,7 @@ impl ArchiveSource for LocalDirSource {
 use super::budget::{ConnectionBudget, SourceMetrics};
 use super::model::{DomainEvent, ReconstructionModel};
 use super::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use super::symbol::SymbolCodec;
+use super::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::errors::ExchangeError;
 use aetelier_types::config::markets::market_config::{DeclaredDatatype, DeclaredSet};
 
@@ -91,15 +91,23 @@ pub enum LineReject {
 }
 
 pub trait LineDecoder: Send + Sync + 'static {
-    fn decode_line(&self, line: &str) -> Result<DecodedLine, LineReject>;
+    fn decode_line(
+        &self,
+        line: &str,
+        pairs: &ConfiguredPairs,
+    ) -> Result<DecodedLine, LineReject>;
 }
 
 pub struct HyperliquidEnvelopeLines;
 
 impl LineDecoder for HyperliquidEnvelopeLines {
-    fn decode_line(&self, line: &str) -> Result<DecodedLine, LineReject> {
+    fn decode_line(
+        &self,
+        line: &str,
+        pairs: &ConfiguredPairs,
+    ) -> Result<DecodedLine, LineReject> {
         let events = super::adapters::hyperliquid::HYPERLIQUID
-            .replay_frame(line)
+            .replay_frame_with(line, pairs)
             .map_err(LineReject::Undecodable)?;
         Ok(DecodedLine {
             events,
@@ -126,7 +134,11 @@ pub const ARCHIVE_LINE_VERSION: u64 = 1;
 pub struct HyperliquidArchiveLines;
 
 impl LineDecoder for HyperliquidArchiveLines {
-    fn decode_line(&self, line: &str) -> Result<DecodedLine, LineReject> {
+    fn decode_line(
+        &self,
+        line: &str,
+        pairs: &ConfiguredPairs,
+    ) -> Result<DecodedLine, LineReject> {
         let parsed: ArchiveLine = serde_json::from_str(line)
             .map_err(|e| LineReject::Undecodable(Box::new(ExchangeError::from(e))))?;
         if parsed.ver_num != ARCHIVE_LINE_VERSION {
@@ -135,7 +147,7 @@ impl LineDecoder for HyperliquidArchiveLines {
             });
         }
         let events = super::adapters::hyperliquid::HYPERLIQUID
-            .replay_frame(parsed.raw.get())
+            .replay_frame_with(parsed.raw.get(), pairs)
             .map_err(LineReject::Undecodable)?;
         let local_ts_us =
             chrono::NaiveDateTime::parse_from_str(parsed.time, "%Y-%m-%dT%H:%M:%S%.f")
@@ -436,6 +448,7 @@ async fn emit_ctx_rows(
     key: &str,
     lines: &[String],
     window: &EntrepotWindow,
+    pairs: &ConfiguredPairs,
     declared: &DeclaredSet,
     tx: &mpsc::Sender<DomainEvent>,
     recv_seq: &mut u64,
@@ -466,7 +479,8 @@ async fn emit_ctx_rows(
             continue;
         };
         let ts_us = crate::framework::model::venue_epoch(ts.timestamp_micros());
-        let Some(pair) = ENTREPOT_HYPERLIQUID_PROFILE.symbol_codec.decode(coin) else {
+        let Some(pair) = pairs.decode(&ENTREPOT_HYPERLIQUID_PROFILE.symbol_codec, coin)
+        else {
             metrics.add_dropped_frames(1);
             continue;
         };
@@ -615,6 +629,7 @@ impl ExchangeAdapter for HyperliquidEntrepotAdapter {
     fn spawn(
         &self,
         _symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -750,6 +765,7 @@ impl ExchangeAdapter for HyperliquidEntrepotAdapter {
                         &key,
                         &lines,
                         &window,
+                        &pairs,
                         &declared,
                         &tx,
                         &mut recv_seq,
@@ -765,7 +781,7 @@ impl ExchangeAdapter for HyperliquidEntrepotAdapter {
                     let mut ver_rejected_lines: u64 = 0;
                     let mut ver_found: u64 = 0;
                     for line in &lines {
-                        match decoder.decode_line(line) {
+                        match decoder.decode_line(line, &pairs) {
                             Ok(decoded) => {
                                 let local = decoded.local_ts_us.unwrap_or_else(now_us);
                                 for mut event in decoded.events {
@@ -857,8 +873,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8192);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let metrics = SourceMetrics::default();
-        let handle =
-            adapter.spawn(Vec::new(), declared, tx, shutdown_rx, metrics.clone());
+        let handle = adapter.spawn(
+            Vec::new(),
+            ConfiguredPairs::default(),
+            declared,
+            tx,
+            shutdown_rx,
+            metrics.clone(),
+        );
         let mut events = Vec::new();
         while let Some(ev) = rx.recv().await {
             events.push(ev);
@@ -940,7 +962,10 @@ mod tests {
         let lines = sol_fixture_lines();
         assert_eq!(lines.len(), 150);
 
-        let first = HyperliquidArchiveLines.decode_line(&lines[0]).ok().unwrap();
+        let first = HyperliquidArchiveLines
+            .decode_line(&lines[0], &ConfiguredPairs::default())
+            .ok()
+            .unwrap();
         assert_eq!(first.events.len(), 1);
         let ts = first.local_ts_us.expect("wrapper time parsed");
         assert_eq!(ts, 1_694_854_801_039_593);
@@ -962,7 +987,10 @@ mod tests {
         let lines = aetelier_entrepot::codec::utf8_lines("btc", &decoded_file).unwrap();
         assert_eq!(lines.len(), 100);
         for line in &lines {
-            let decoded = HyperliquidArchiveLines.decode_line(line).ok().unwrap();
+            let decoded = HyperliquidArchiveLines
+                .decode_line(line, &ConfiguredPairs::default())
+                .ok()
+                .unwrap();
             match &decoded.events[0] {
                 DomainEvent::Book(d) => {
                     assert_eq!(d.bids.len(), 20);
@@ -972,7 +1000,10 @@ mod tests {
                 other => panic!("expected a book, got {other:?}"),
             }
         }
-        let first = HyperliquidArchiveLines.decode_line(&lines[0]).ok().unwrap();
+        let first = HyperliquidArchiveLines
+            .decode_line(&lines[0], &ConfiguredPairs::default())
+            .ok()
+            .unwrap();
         assert_eq!(
             first.local_ts_us.unwrap(),
             1_785_574_804_715_463,
@@ -986,7 +1017,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         value["ver_num"] = serde_json::json!(2);
         let v2 = value.to_string();
-        match HyperliquidArchiveLines.decode_line(&v2) {
+        match HyperliquidArchiveLines.decode_line(&v2, &ConfiguredPairs::default()) {
             Err(LineReject::UnsupportedVersion { found }) => assert_eq!(found, 2),
             _ => panic!("a v2 line must be refused as unsupported"),
         }
@@ -1065,6 +1096,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(true);
         let handle = adapter.spawn(
             vec!["BTC".to_string()],
+            ConfiguredPairs::default(),
             DeclaredSet::only(DeclaredDatatype::Orderbook),
             tx,
             shutdown_rx,

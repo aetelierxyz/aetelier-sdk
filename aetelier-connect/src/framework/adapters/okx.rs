@@ -22,7 +22,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{AckOutcome, Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::okx::decoder::OkxDecoder;
 use crate::sources::okx::events::OkxWssEvent;
 use crate::sources::okx::responses::{OkxOrderbookData, OkxTradeData};
@@ -121,6 +121,7 @@ impl ProtocolHooks for OkxHooks {
 #[derive(Default)]
 pub struct OkxNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl OkxNormalizer {
@@ -170,7 +171,7 @@ impl Normalizer for OkxNormalizer {
             // print rather than only the first (no head-drop).
             OkxWssEvent::TradeData(trades) => trades
                 .into_iter()
-                .filter_map(|t| normalize_trade(t, &self.metrics))
+                .filter_map(|t| normalize_trade(t, &self.pairs, &self.metrics))
                 .collect(),
         }
     }
@@ -178,8 +179,12 @@ impl Normalizer for OkxNormalizer {
 
 /// Map one decoded `trades` print to a `DomainEvent::Trade`. Every dropped
 /// print bumps `dropped_frames`.
-fn normalize_trade(t: OkxTradeData, metrics: &SourceMetrics) -> Option<DomainEvent> {
-    let Some(pair) = OKX_CODEC.decode(&t.inst_id) else {
+fn normalize_trade(
+    t: OkxTradeData,
+    pairs: &ConfiguredPairs,
+    metrics: &SourceMetrics,
+) -> Option<DomainEvent> {
+    let Some(pair) = pairs.decode(&OKX_CODEC, &t.inst_id) else {
         tracing::warn!(symbol = %t.inst_id, "okx.trade.bad_symbol");
         metrics.add_dropped_frames(1);
         return None;
@@ -273,6 +278,7 @@ impl ExchangeAdapter for OkxAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -284,6 +290,7 @@ impl ExchangeAdapter for OkxAdapter {
             declared,
             OkxNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -307,13 +314,15 @@ impl ExchangeAdapter for OkxAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = OkxNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match OkxDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

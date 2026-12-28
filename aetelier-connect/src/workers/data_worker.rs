@@ -169,6 +169,7 @@ impl DataWorker {
                  [collect.datatypes.transactions]"
             )));
         }
+        config.common.instrument()?;
 
         let has_channel = config
             .output
@@ -372,11 +373,10 @@ impl DataWorker {
         let exchange_enum: aetelier_types::exchanges::Exchange = self.core.exchange();
         let datatypes = self.core.datatypes().clone();
         let symbol = self.core.symbol().to_string();
-        let pair = aetelier_types::trading_pair::TradingPair::from_exchange_symbol(
-            &symbol,
-            exchange_enum,
-        )
-        .expect("valid exchange symbol");
+        let instrument = self.core.startup_instrument()?;
+        let pair = instrument.as_pair().cloned().ok_or_else(|| {
+            anyhow::anyhow!("invalid symbol '{symbol}' for exchange {exchange_enum:?}")
+        })?;
 
         // Snapshot initial status fields for periodic updates (before moving self).
         let initial_datatypes = datatypes.enabled_names();
@@ -555,13 +555,14 @@ impl DataWorker {
             anyhow::bail!(e);
         }
 
-        let pair = adapter
-            .profile()
-            .symbol_codec
-            .decode(&symbol)
-            .ok_or_else(|| {
-                anyhow::anyhow!("cannot decode symbol {symbol} for {exchange_name}")
-            })?;
+        let instrument = self.core.startup_instrument()?;
+        let pairs = crate::framework::symbol::ConfiguredPairs::for_instrument(
+            &symbol,
+            &instrument,
+        );
+        let pair = instrument.as_pair().cloned().ok_or_else(|| {
+            anyhow::anyhow!("invalid symbol '{symbol}' for exchange {exchange_name}")
+        })?;
 
         // Topic strings derived once from the configured symbol + depth — byte-
         // identical to the legacy raw path's topic naming.
@@ -629,6 +630,7 @@ impl DataWorker {
             let adapter_handle = adapter.spawn_env(
                 environment,
                 vec![symbol.clone()],
+                pairs.clone(),
                 declared_set.clone(),
                 dev_tx,
                 shutdown.clone(),
@@ -875,6 +877,8 @@ mod tests {
     use crate::config::workers::DataWorkerManifest;
 
     fn cfg(exchange: &str, framework: bool) -> DataWorkerConfig {
+        let symbol = aetelier_types::trading_pair::TradingPair::new("BTC", "USDT")
+            .to_wire_symbol(exchange.parse().unwrap());
         let toml = format!(
             r#"
 [collect]
@@ -892,7 +896,7 @@ enabled = true
 type = "channel"
 
 [[workers]]
-symbol = "BTCUSDT"
+symbol = "{symbol}"
 "#
         );
         DataWorkerManifest::from_str(&toml)

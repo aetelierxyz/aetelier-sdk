@@ -36,7 +36,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::gateio::decoder::GateioDecoder;
 use crate::sources::gateio::events::GateioWssEvent;
 use crate::sources::gateio::responses::{GateioOrderbookData, GateioTradeData};
@@ -139,6 +139,7 @@ impl ProtocolHooks for GateioHooks {
 #[derive(Default)]
 pub struct GateioNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl GateioNormalizer {
@@ -179,7 +180,9 @@ impl Normalizer for GateioNormalizer {
                 vec![DomainEvent::Book(Self::to_delta(&resp.result))]
             }
             GateioWssEvent::TradeData(t) => {
-                normalize_trade(t, &self.metrics).into_iter().collect()
+                normalize_trade(t, &self.pairs, &self.metrics)
+                    .into_iter()
+                    .collect()
             }
         }
     }
@@ -187,8 +190,12 @@ impl Normalizer for GateioNormalizer {
 
 /// Map one decoded `spot.trades` print to a `DomainEvent::Trade`. Every
 /// dropped print bumps `dropped_frames`.
-fn normalize_trade(t: GateioTradeData, metrics: &SourceMetrics) -> Option<DomainEvent> {
-    let Some(pair) = GATEIO_CODEC.decode(&t.currency_pair) else {
+fn normalize_trade(
+    t: GateioTradeData,
+    pairs: &ConfiguredPairs,
+    metrics: &SourceMetrics,
+) -> Option<DomainEvent> {
+    let Some(pair) = pairs.decode(&GATEIO_CODEC, &t.currency_pair) else {
         tracing::warn!(symbol = %t.currency_pair, "gateio.trade.bad_symbol");
         metrics.add_dropped_frames(1);
         return None;
@@ -273,6 +280,7 @@ impl ExchangeAdapter for GateioAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -284,6 +292,7 @@ impl ExchangeAdapter for GateioAdapter {
             declared,
             GateioNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -307,13 +316,15 @@ impl ExchangeAdapter for GateioAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = GateioNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match GateioDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

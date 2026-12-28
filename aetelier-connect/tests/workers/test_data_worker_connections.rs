@@ -43,6 +43,8 @@ fn sample_config() -> MarketSnapshotConfig {
         },
         symbol: SymbolSection {
             name: "BTCUSDT".into(),
+            base: None,
+            quote: None,
             sync_mode: SyncMode::OnTrade,
         },
         update_frequency: UpdateFrequency {
@@ -449,6 +451,8 @@ fn coinbase_config() -> MarketSnapshotConfig {
         },
         symbol: SymbolSection {
             name: "BTC-USD".into(),
+            base: None,
+            quote: None,
             sync_mode: SyncMode::OnTrade,
         },
         update_frequency: UpdateFrequency {
@@ -555,6 +559,8 @@ fn kraken_config() -> MarketSnapshotConfig {
         },
         symbol: SymbolSection {
             name: "BTC/USD".into(),
+            base: None,
+            quote: None,
             sync_mode: SyncMode::OnTrade,
         },
         update_frequency: UpdateFrequency {

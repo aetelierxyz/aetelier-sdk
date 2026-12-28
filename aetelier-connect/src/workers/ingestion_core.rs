@@ -174,6 +174,12 @@ impl IngestionCore {
         &self.common.symbol
     }
 
+    pub(crate) fn startup_instrument(
+        &self,
+    ) -> Result<aetelier_types::Instrument, ConnectError> {
+        self.common.startup_instrument()
+    }
+
     /// The datatypes configuration.
     pub fn datatypes(&self) -> &DataTypesSection {
         &self.common.datatypes

@@ -28,7 +28,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 
 use crate::sources::upbit::decoder::UpbitDecoder;
 use crate::sources::upbit::events::UpbitWssEvent;
@@ -96,6 +96,7 @@ impl ProtocolHooks for UpbitHooks {
 #[derive(Default)]
 pub struct UpbitNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl Normalizer for UpbitNormalizer {
@@ -129,7 +130,7 @@ impl Normalizer for UpbitNormalizer {
                 })]
             }
             UpbitWssEvent::Trade(t) => {
-                let Some(pair) = UPBIT_CODEC.decode(&t.code) else {
+                let Some(pair) = self.pairs.decode(&UPBIT_CODEC, &t.code) else {
                     tracing::warn!(symbol = %t.code, "upbit.trade.bad_symbol");
                     self.metrics.add_dropped_frames(1);
                     return Vec::new();
@@ -217,6 +218,7 @@ impl ExchangeAdapter for UpbitAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -228,6 +230,7 @@ impl ExchangeAdapter for UpbitAdapter {
             declared,
             UpbitNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -251,13 +254,15 @@ impl ExchangeAdapter for UpbitAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = UpbitNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match UpbitDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

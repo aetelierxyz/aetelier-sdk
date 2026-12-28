@@ -11,8 +11,9 @@ use serde::Deserialize;
 use std::path::Path;
 
 use super::common::{
-    CommonWorkerFields, ManifestMetadata, OutputSinkConfig, ReconnectSection,
+    CommonWorkerFields, ManifestMetadata, OutputSinkConfig, ReconnectSection, wire_symbol,
 };
+use aetelier_types::config::markets::WorkerSymbol;
 use aetelier_types::config::markets::market_config::{
     DataTypesSection, MarketSnapshotConfig,
 };
@@ -136,7 +137,12 @@ pub struct DataWorkerCollect {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DataWorkerEntry {
     /// Trading pair (e.g. `"BTCUSDT"`).
-    pub symbol: String,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
     /// Override the default exchange for this worker.
     #[serde(default)]
     pub exchange: Option<String>,
@@ -191,7 +197,27 @@ impl DataWorkerManifest {
     pub fn from_str(toml_content: &str) -> Result<Self, ConnectError> {
         let manifest: Self = toml::from_str(toml_content)
             .map_err(|e| ConnectError::Parse(format!("DataWorkerManifest: {e}")))?;
+        manifest.admit_symbols()?;
         Ok(manifest)
+    }
+
+    fn venue_of<'a>(&'a self, entry: &'a DataWorkerEntry) -> &'a str {
+        entry.exchange.as_deref().unwrap_or(&self.collect.exchange)
+    }
+
+    fn admit_symbols(&self) -> Result<(), ConnectError> {
+        for entry in &self.workers {
+            WorkerSymbol::resolve(
+                self.venue_of(entry),
+                entry.symbol.as_deref(),
+                entry.base.as_deref(),
+                entry.quote.as_deref(),
+            )
+            .map_err(|e| {
+                ConnectError::Parse(format!("DataWorkerManifest: [[workers]]: {e}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Resolve every [`DataWorkerEntry`] into a fully-specified
@@ -209,8 +235,15 @@ impl DataWorkerManifest {
         let d = &self.collect;
         DataWorkerConfig {
             common: CommonWorkerFields {
-                exchange: entry.exchange.clone().unwrap_or_else(|| d.exchange.clone()),
-                symbol: entry.symbol.clone(),
+                exchange: self.venue_of(entry).to_string(),
+                symbol: wire_symbol(
+                    self.venue_of(entry),
+                    entry.symbol.as_deref(),
+                    entry.base.as_deref(),
+                    entry.quote.as_deref(),
+                ),
+                base: entry.base.clone(),
+                quote: entry.quote.clone(),
                 market_type: entry.market_type.unwrap_or(d.market_type),
                 environment: d.environment,
                 datatypes: entry
@@ -286,7 +319,7 @@ symbol = "ETHUSDT"
         let manifest = DataWorkerManifest::from_str(MINIMAL_TOML).unwrap();
         assert_eq!(manifest.collect.exchange, "bybit");
         assert_eq!(manifest.workers.len(), 1);
-        assert_eq!(manifest.workers[0].symbol, "BTCUSDT");
+        assert_eq!(manifest.workers[0].symbol.as_deref(), Some("BTCUSDT"));
         assert!(manifest.metadata.is_none());
     }
 

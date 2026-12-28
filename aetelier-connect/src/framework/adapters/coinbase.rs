@@ -25,7 +25,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::coinbase::decoder::CoinbaseDecoder;
 use crate::sources::coinbase::events::CoinbaseWssEvent;
 use crate::sources::coinbase::responses::orderbooks::{
@@ -261,6 +261,7 @@ impl SeqTracker {
 #[derive(Default)]
 pub struct CoinbaseNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
     /// `Some` on the level2 socket only. `Mutex` because `normalize` takes
     /// `&self`; the driver is the sole caller, so it is uncontended.
     tracker: Option<std::sync::Mutex<SeqTracker>>,
@@ -268,17 +269,19 @@ pub struct CoinbaseNormalizer {
 
 impl CoinbaseNormalizer {
     /// The book-socket normalizer: connection-continuity tracking armed.
-    pub fn sequence_tracked(metrics: SourceMetrics) -> Self {
+    pub fn sequence_tracked(metrics: SourceMetrics, pairs: ConfiguredPairs) -> Self {
         Self {
             metrics,
+            pairs,
             tracker: Some(std::sync::Mutex::new(SeqTracker::new())),
         }
     }
 
     /// The trade-socket normalizer: no tracker.
-    pub fn passthrough(metrics: SourceMetrics) -> Self {
+    pub fn passthrough(metrics: SourceMetrics, pairs: ConfiguredPairs) -> Self {
         Self {
             metrics,
+            pairs,
             tracker: None,
         }
     }
@@ -306,7 +309,12 @@ impl CoinbaseNormalizer {
     /// continuity is `update_id > last` (the counter is bumped by every message
     /// on the socket, so it is not a per-book contiguous id). `is_snapshot`
     /// selects the seed vs delta path.
-    fn to_delta(seq: u64, event_ts: u64, event: &CoinbaseL2Event) -> NormalizedDelta {
+    fn to_delta(
+        seq: u64,
+        event_ts: u64,
+        event: &CoinbaseL2Event,
+        pairs: &ConfiguredPairs,
+    ) -> NormalizedDelta {
         let mut bids = Vec::new();
         let mut asks = Vec::new();
         for update in &event.updates {
@@ -318,7 +326,7 @@ impl CoinbaseNormalizer {
             }
         }
         NormalizedDelta {
-            symbol: event.product_id.clone(),
+            symbol: subscribed_product(pairs, &event.product_id),
             bids,
             asks,
             update_id: seq,
@@ -348,7 +356,7 @@ impl Normalizer for CoinbaseNormalizer {
                 if let Some(gap) = self.track(resp.sequence_num, None) {
                     evs.push(gap);
                 }
-                evs.extend(normalize_book(resp));
+                evs.extend(normalize_book(resp, &self.pairs));
                 evs
             }
             // `market_trades` may batch many trades; emit one Trade per trade
@@ -361,7 +369,7 @@ impl Normalizer for CoinbaseNormalizer {
             CoinbaseWssEvent::TradeData(trades) => trades
                 .into_iter()
                 .rev()
-                .filter_map(|t| normalize_trade(t, &self.metrics))
+                .filter_map(|t| normalize_trade(t, &self.pairs, &self.metrics))
                 .collect(),
             // The contiguity anchor: the heartbeat's counter delta explains
             // dropped-heartbeat slots; whatever remains unexplained past the
@@ -382,7 +390,20 @@ impl Normalizer for CoinbaseNormalizer {
     }
 }
 
-fn normalize_book(resp: CoinbaseOrderbookResponse) -> Vec<DomainEvent> {
+fn subscribed_product(pairs: &ConfiguredPairs, product_id: &str) -> String {
+    if pairs.get(product_id).is_none() && product_id.ends_with("-USD") {
+        let aliased = format!("{product_id}C");
+        if pairs.get(&aliased).is_some() {
+            return aliased;
+        }
+    }
+    product_id.to_string()
+}
+
+fn normalize_book(
+    resp: CoinbaseOrderbookResponse,
+    pairs: &ConfiguredPairs,
+) -> Vec<DomainEvent> {
     // Envelope ISO timestamp, parsed once per frame and shared across its events.
     let event_ts = resp.timestamp_us();
     resp.events
@@ -392,6 +413,7 @@ fn normalize_book(resp: CoinbaseOrderbookResponse) -> Vec<DomainEvent> {
                 resp.sequence_num,
                 event_ts,
                 e,
+                pairs,
             ))
         })
         .collect()
@@ -399,8 +421,14 @@ fn normalize_book(resp: CoinbaseOrderbookResponse) -> Vec<DomainEvent> {
 
 /// Map one decoded `market_trades` print to a `DomainEvent::Trade`. Every
 /// dropped print bumps `dropped_frames`.
-fn normalize_trade(t: CoinbaseTradeData, metrics: &SourceMetrics) -> Option<DomainEvent> {
-    let Some(pair) = COINBASE_CODEC.decode(&t.product_id) else {
+fn normalize_trade(
+    t: CoinbaseTradeData,
+    pairs: &ConfiguredPairs,
+    metrics: &SourceMetrics,
+) -> Option<DomainEvent> {
+    let Some(pair) =
+        pairs.decode(&COINBASE_CODEC, &subscribed_product(pairs, &t.product_id))
+    else {
         tracing::warn!(symbol = %t.product_id, "coinbase.trade.bad_symbol");
         metrics.add_dropped_frames(1);
         return None;
@@ -494,6 +522,7 @@ impl ExchangeAdapter for CoinbaseAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -513,7 +542,7 @@ impl ExchangeAdapter for CoinbaseAdapter {
                 Arc::new(CoinbaseHooks::level2()),
                 symbols.clone(),
                 declared.clone(),
-                CoinbaseNormalizer::sequence_tracked(metrics.clone()),
+                CoinbaseNormalizer::sequence_tracked(metrics.clone(), pairs.clone()),
                 tx.clone(),
                 shutdown.clone(),
                 DEFAULT_RAW_BUFFER,
@@ -525,7 +554,7 @@ impl ExchangeAdapter for CoinbaseAdapter {
                 Arc::new(CoinbaseHooks::trades()),
                 symbols.clone(),
                 declared.clone(),
-                CoinbaseNormalizer::passthrough(metrics.clone()),
+                CoinbaseNormalizer::passthrough(metrics.clone(), pairs.clone()),
                 tx.clone(),
                 shutdown.clone(),
                 DEFAULT_RAW_BUFFER,
@@ -597,15 +626,17 @@ impl ExchangeAdapter for CoinbaseAdapter {
         out
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         // Replay is stateless per frame (a fresh normalizer per call), so the
         // sequence tracker never fires here — offline replay certifies the
         // decode surface; the tracker has its own stateful tests.
-        let normalizer = CoinbaseNormalizer::passthrough(SourceMetrics::default());
+        let normalizer =
+            CoinbaseNormalizer::passthrough(SourceMetrics::default(), pairs.clone());
         match CoinbaseDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),
             None => Ok(Vec::new()),
@@ -679,6 +710,24 @@ mod tests {
                 assert_eq!(nd.asks, vec![("101.0".to_string(), "2.0".to_string())]);
             }
             other => panic!("expected Book, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn frames_of_the_dollar_book_serve_a_worker_on_its_usdc_alias() {
+        let pair = |quote| aetelier_types::trading_pair::TradingPair::new("BTC", quote);
+        for (wire, quote) in [("BTC-USDC", "USDC"), ("BTC-USD", "USD")] {
+            let pairs: ConfiguredPairs =
+                [(wire.to_string(), pair(quote))].into_iter().collect();
+            let book = normalize_book(book_resp("snapshot", 42, "BTC-USD"), &pairs);
+            assert!(matches!(&book[0], DomainEvent::Book(nd) if nd.symbol == wire));
+            let print = trade("1", "BTC-USD", "100.0", "0.1", "BUY");
+            match normalize_trade(print, &pairs, &SourceMetrics::default()) {
+                Some(DomainEvent::Trade { trade, .. }) => {
+                    assert_eq!(trade.pair, pair(quote));
+                }
+                other => panic!("expected Trade, got {other:?}"),
+            }
         }
     }
 
@@ -899,7 +948,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn normalize_emits_gap_before_the_frames_own_deltas() {
-        let n = CoinbaseNormalizer::sequence_tracked(SourceMetrics::default());
+        let n = CoinbaseNormalizer::sequence_tracked(
+            SourceMetrics::default(),
+            ConfiguredPairs::default(),
+        );
         assert_eq!(
             n.normalize(CoinbaseWssEvent::OrderbookData(book_resp(
                 "snapshot", 0, "BTC-USD"
@@ -957,7 +1009,10 @@ mod tests {
         assert!(frames.len() > 100, "fixture should carry a real window");
 
         // Clean pass: no gap, every frame decodes.
-        let n = CoinbaseNormalizer::sequence_tracked(SourceMetrics::default());
+        let n = CoinbaseNormalizer::sequence_tracked(
+            SourceMetrics::default(),
+            ConfiguredPairs::default(),
+        );
         let mut gaps = 0u32;
         for f in &frames {
             let Some(ev) = CoinbaseDecoder::decode(f).expect("frame decodes") else {
@@ -974,7 +1029,10 @@ mod tests {
 
         // Injected drop: skip one mid-stream frame, advance past the
         // debounce, keep replaying — exactly one confirmed gap.
-        let n = CoinbaseNormalizer::sequence_tracked(SourceMetrics::default());
+        let n = CoinbaseNormalizer::sequence_tracked(
+            SourceMetrics::default(),
+            ConfiguredPairs::default(),
+        );
         let skip = frames.len() / 2;
         let mut confirmed: Vec<u64> = Vec::new();
         for (i, f) in frames.iter().enumerate() {

@@ -28,13 +28,12 @@ use crate::clients::reconnect::{ReconnectAction, ReconnectPolicy};
 use crate::framework::budget::SourceMetrics;
 use crate::framework::registry::TaskExit;
 use crate::framework::runtime::{ReconstructedEvent, RuntimeOutcome, SourceRuntime};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::ConfiguredPairs;
 
 use crate::config::workers::{MarketWorkerConfig, OutputSinkConfig};
 use crate::errors::ConnectError;
 use crate::sources::ExchangeEvent;
 use crate::synchronizers::{ClockMode, MarketSynchronizer};
-use aetelier_types::Instrument;
 use aetelier_types::exchanges::Exchange;
 use aetelier_types::levels::Level;
 use aetelier_types::orders::OrderSide;
@@ -288,6 +287,7 @@ impl MarketWorker {
 
         let ob_depth = config.common.datatypes.orderbook.depth;
         let core = IngestionCore::new(config.common.clone())?;
+        config.common.instrument()?;
 
         // Build registry for channel sink (if requested).
         let has_channel = config
@@ -514,13 +514,10 @@ impl MarketWorker {
 
         // Pipeline: passthrough for most exchanges, BookInitializer for Binance.
         let exchange_enum: Exchange = core.exchange();
-        let pair = TradingPair::from_exchange_symbol(&symbol, exchange_enum).ok_or_else(
-            || {
-                anyhow::anyhow!(
-                    "invalid symbol '{symbol}' for exchange {exchange_enum:?}"
-                )
-            },
-        )?;
+        let instrument = core.startup_instrument()?;
+        let pair = instrument.as_pair().cloned().ok_or_else(|| {
+            anyhow::anyhow!("invalid symbol '{symbol}' for exchange {exchange_enum:?}")
+        })?;
         let pipeline = crate::workers::pipeline::build_pipeline(
             exchange_enum,
             &symbol,
@@ -947,11 +944,8 @@ impl MarketWorker {
             anyhow::bail!(e);
         }
 
-        let instrument = framework_instrument(
-            &adapter.profile().symbol_codec,
-            &exchange_name,
-            &symbol,
-        )?;
+        let instrument = core.startup_instrument()?;
+        let pairs = ConfiguredPairs::for_instrument(&symbol, &instrument);
         let slot_symbol = instrument.canonical();
         let model = adapter.book_model("orders");
         // The adapter is the single source of truth for the seeding
@@ -1167,14 +1161,16 @@ impl MarketWorker {
             let adapter_handle = adapter.spawn_env(
                 environment,
                 vec![symbol.clone()],
+                pairs.clone(),
                 declared_set.clone(),
                 dev_tx,
                 adapter_shutdown.clone(),
                 metrics.clone(),
             );
-            let runtime = SourceRuntime::new(
+            let runtime = SourceRuntime::with_pairs(
                 exchange_name.clone(),
                 codec.clone(),
+                pairs.clone(),
                 vec![symbol.clone()],
                 model.clone(),
                 recovery,
@@ -1840,16 +1836,6 @@ fn maybe_flush(
         *flushes += 1;
     }
     Ok(())
-}
-
-fn framework_instrument(
-    codec: &SymbolCodec,
-    exchange_name: &str,
-    symbol: &str,
-) -> anyhow::Result<Instrument> {
-    codec.decode_instrument(symbol).ok_or_else(|| {
-        anyhow::anyhow!("cannot decode symbol {symbol} for {exchange_name}")
-    })
 }
 
 fn stream_attach_ended(
@@ -2885,7 +2871,7 @@ symbol = "{JUPITER_V6}"
             DeclaredDatatype, DeclaredSet,
         };
         let address = aetelier_types::onchain::ChainAddress::solana(JUPITER_V6).unwrap();
-        let instrument = Instrument::from(address);
+        let instrument = aetelier_types::Instrument::from(address);
         let feeds = crate::framework::feed::FeedSet::for_declared(
             Exchange::Solana,
             &instrument,
@@ -3096,65 +3082,5 @@ symbol = "{JUPITER_V6}"
             .filter_map(|snap| snap.orderbook.as_ref().map(|ob| ob.orderbook_ts_us))
             .collect();
         assert_eq!(books.first(), Some(&1_791_321_096_929_000));
-    }
-
-    #[test]
-    fn framework_instrument_decodes_every_registered_cex_wire_symbol() {
-        use crate::framework::registry::registry;
-        let cases = [
-            ("binance", "BTCUSDT", "BTC/USDT"),
-            ("okx", "BTC-USDT", "BTC/USDT"),
-            ("kraken", "BTC/USD", "BTC/USD"),
-            ("coinbase", "BTC-USD", "BTC/USD"),
-            ("bybit", "BTCUSDT", "BTC/USDT"),
-            ("gateio", "BTC_USDT", "BTC/USDT"),
-            ("bitget", "BTCUSDT", "BTC/USDT"),
-            ("poloniex", "BTC_USDT", "BTC/USDT"),
-            ("upbit", "KRW-BTC", "BTC/KRW"),
-            ("htx", "btcusdt", "BTC/USDT"),
-            ("bitso", "btc_mxn", "BTC/MXN"),
-            ("kucoin", "BTC-USDT", "BTC/USDT"),
-            ("hyperliquid", "BTC", "BTC/USDC"),
-        ];
-        for (id, adapter) in registry() {
-            let exchange: Exchange = id.parse().unwrap();
-            if exchange.chain().is_some() {
-                continue;
-            }
-            let (_, symbol, canonical) = cases
-                .iter()
-                .find(|(venue, ..)| venue == id)
-                .unwrap_or_else(|| panic!("no wire symbol listed for {id}"));
-            let codec = &adapter.profile().symbol_codec;
-            let instrument = framework_instrument(codec, id, symbol).unwrap();
-            assert_eq!(instrument.canonical(), *canonical, "{id}");
-            assert_eq!(instrument.as_pair(), codec.decode(symbol).as_ref(), "{id}");
-        }
-        for (venue, ..) in cases {
-            assert!(registry().contains_key(venue), "{venue} is not registered");
-        }
-    }
-
-    #[test]
-    fn undecodable_symbol_names_the_symbol_and_venue() {
-        use crate::framework::registry::registry;
-        let coinbase = &registry().get("coinbase").unwrap().profile().symbol_codec;
-        let err = framework_instrument(coinbase, "coinbase", "BTCUSD").unwrap_err();
-        assert_eq!(err.to_string(), "cannot decode symbol BTCUSD for coinbase");
-
-        let chain = SymbolCodec::ChainAddress {
-            chain: aetelier_types::onchain::Chain::Solana,
-        };
-        let folded = JUPITER_V6.to_lowercase();
-        for symbol in [folded.as_str(), "BTCUSDT", "BTC/USDT"] {
-            let err = framework_instrument(&chain, "solana", symbol).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!("cannot decode symbol {symbol} for solana")
-            );
-        }
-        let address = framework_instrument(&chain, "solana", JUPITER_V6).unwrap();
-        assert_eq!(address.canonical(), JUPITER_V6);
-        assert!(address.as_pair().is_none());
     }
 }

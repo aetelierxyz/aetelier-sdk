@@ -10,8 +10,9 @@ use serde::Deserialize;
 use std::path::Path;
 
 use super::common::{
-    CommonWorkerFields, ManifestMetadata, OutputSinkConfig, ReconnectSection,
+    CommonWorkerFields, ManifestMetadata, OutputSinkConfig, ReconnectSection, wire_symbol,
 };
+use aetelier_types::config::markets::WorkerSymbol;
 use aetelier_types::config::markets::market_config::{
     DataTypesSection, GridFrequency, MarketSnapshotConfig, SyncMode, UpdateFrequency,
     ZeroGridFrequency,
@@ -582,7 +583,12 @@ pub struct MarketWorkerCollect {
 #[derive(Debug, Clone, Deserialize)]
 pub struct MarketWorkerEntry {
     /// Trading pair (e.g. `"BTCUSDT"`).
-    pub symbol: String,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
     /// Override the default exchange.
     #[serde(default)]
     pub exchange: Option<String>,
@@ -609,8 +615,10 @@ fn default_output_sinks() -> Vec<OutputSinkConfig> {
 
 const SYNC_KEYS: [&str; 3] = ["sync_mode", "update_frequency", "flush_threshold"];
 
-const WORKER_KEYS: [&str; 7] = [
+const WORKER_KEYS: [&str; 9] = [
     "symbol",
+    "base",
+    "quote",
     "exchange",
     "market_type",
     "sync_mode",
@@ -638,11 +646,31 @@ impl MarketWorkerManifest {
     pub fn from_str(toml_content: &str) -> Result<Self, ConnectError> {
         let manifest: Self = toml::from_str(toml_content)
             .map_err(|e| ConnectError::Parse(format!("MarketWorkerManifest: {e}")))?;
+        manifest.admit_symbols()?;
         if manifest.declares_chain_venue() {
             manifest.reject_duplicate_addresses()?;
             manifest.reject_unread_keys(toml_content)?;
         }
         Ok(manifest)
+    }
+
+    fn venue_of<'a>(&'a self, entry: &'a MarketWorkerEntry) -> &'a str {
+        entry.exchange.as_deref().unwrap_or(&self.collect.exchange)
+    }
+
+    fn admit_symbols(&self) -> Result<(), ConnectError> {
+        for entry in &self.workers {
+            WorkerSymbol::resolve(
+                self.venue_of(entry),
+                entry.symbol.as_deref(),
+                entry.base.as_deref(),
+                entry.quote.as_deref(),
+            )
+            .map_err(|e| {
+                ConnectError::Parse(format!("MarketWorkerManifest: [[workers]]: {e}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Resolve every [`MarketWorkerEntry`] into a fully-specified
@@ -660,10 +688,7 @@ impl MarketWorkerManifest {
     }
 
     fn worker_chain(&self, entry: &MarketWorkerEntry) -> Option<Chain> {
-        entry
-            .exchange
-            .as_deref()
-            .unwrap_or(&self.collect.exchange)
+        self.venue_of(entry)
             .parse::<Exchange>()
             .ok()
             .and_then(Exchange::chain)
@@ -681,7 +706,9 @@ impl MarketWorkerManifest {
             let Some(chain) = self.worker_chain(entry) else {
                 continue;
             };
-            let Ok(address) = ChainAddress::parse(chain, &entry.symbol) else {
+            let Ok(address) =
+                ChainAddress::parse(chain, entry.symbol.as_deref().unwrap_or_default())
+            else {
                 continue;
             };
             if !seen.insert(address) {
@@ -737,8 +764,15 @@ impl MarketWorkerManifest {
         let d = &self.collect;
         MarketWorkerConfig {
             common: CommonWorkerFields {
-                exchange: entry.exchange.clone().unwrap_or_else(|| d.exchange.clone()),
-                symbol: entry.symbol.clone(),
+                exchange: self.venue_of(entry).to_string(),
+                symbol: wire_symbol(
+                    self.venue_of(entry),
+                    entry.symbol.as_deref(),
+                    entry.base.as_deref(),
+                    entry.quote.as_deref(),
+                ),
+                base: entry.base.clone(),
+                quote: entry.quote.clone(),
                 market_type: entry.market_type.unwrap_or(d.market_type),
                 environment: d.environment,
                 datatypes: entry
@@ -1466,7 +1500,7 @@ sync_mode = "on_orderbook"
         let manifest = MarketWorkerManifest::from_str(MINIMAL_MARKET_TOML).unwrap();
         assert_eq!(manifest.collect.exchange, "bybit");
         assert_eq!(manifest.workers.len(), 1);
-        assert_eq!(manifest.workers[0].symbol, "BTCUSDT");
+        assert_eq!(manifest.workers[0].symbol.as_deref(), Some("BTCUSDT"));
         assert!(manifest.metadata.is_none());
     }
 
@@ -2112,9 +2146,13 @@ end = "2023-09-16""#;
         let sync = table["collect"]["sync"].as_table().unwrap();
         let worker = table["workers"][0].as_table().unwrap();
         assert!(SYNC_KEYS.iter().all(|key| sync.contains_key(*key)));
-        assert!(WORKER_KEYS.iter().all(|key| worker.contains_key(*key)));
+        let read_on_chain: Vec<&str> = WORKER_KEYS
+            .into_iter()
+            .filter(|key| !matches!(*key, "base" | "quote"))
+            .collect();
+        assert!(read_on_chain.iter().all(|key| worker.contains_key(*key)));
         assert_eq!(sync.len(), SYNC_KEYS.len());
-        assert_eq!(worker.len(), WORKER_KEYS.len());
+        assert_eq!(worker.len(), read_on_chain.len());
         let config = resolve(&toml);
         assert!(config.framework_ingest);
         assert_eq!(config.sync.sync_mode, SyncMode::OnSlot);

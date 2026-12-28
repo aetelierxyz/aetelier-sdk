@@ -24,7 +24,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::bitso::decoder::BitsoDecoder;
 use crate::sources::bitso::events::BitsoWssEvent;
 use crate::sources::bitso::rest::parse_snapshot;
@@ -87,6 +87,7 @@ impl ProtocolHooks for BitsoHooks {
 #[derive(Default)]
 pub struct BitsoNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
     /// Last seen envelope sequence per book. Per-connection state (a fresh
     /// normalizer is built per spawn), so the first frame of a connection
     /// seeds the counter without a check. `Mutex` because `normalize` takes
@@ -172,7 +173,7 @@ impl Normalizer for BitsoNormalizer {
                 evs
             }
             BitsoWssEvent::Trades(m) => {
-                let Some(pair) = BITSO_CODEC.decode(&m.book) else {
+                let Some(pair) = self.pairs.decode(&BITSO_CODEC, &m.book) else {
                     tracing::warn!(symbol = %m.book, "bitso.trade.bad_symbol");
                     self.metrics.add_dropped_frames(1);
                     return Vec::new();
@@ -262,6 +263,7 @@ impl ExchangeAdapter for BitsoAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -273,6 +275,7 @@ impl ExchangeAdapter for BitsoAdapter {
             declared,
             BitsoNormalizer {
                 metrics: metrics.clone(),
+                pairs,
                 ..Default::default()
             },
             tx,
@@ -297,13 +300,15 @@ impl ExchangeAdapter for BitsoAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = BitsoNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
             ..Default::default()
         };
         match BitsoDecoder::decode(raw)? {

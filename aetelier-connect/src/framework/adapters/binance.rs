@@ -33,7 +33,7 @@ use crate::framework::protocol::{
     AckOutcome, ControlAction, Heartbeat, ProtocolHooks, shutdown_notice,
 };
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::binance::decoder::BinanceDecoder;
 use crate::sources::binance::events::BinanceWssEvent;
 
@@ -146,6 +146,7 @@ impl ProtocolHooks for BinanceHooks {
 #[derive(Default)]
 pub struct BinanceNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl Normalizer for BinanceNormalizer {
@@ -162,7 +163,7 @@ impl Normalizer for BinanceNormalizer {
             BinanceWssEvent::DepthSnapshot(_) => Vec::new(),
 
             BinanceWssEvent::TradeData(t) => {
-                let Some(pair) = BINANCE_CODEC.decode(&t.symbol) else {
+                let Some(pair) = self.pairs.decode(&BINANCE_CODEC, &t.symbol) else {
                     tracing::warn!(symbol = %t.symbol, "binance.trade.bad_symbol");
                     self.metrics.add_dropped_frames(1);
                     return Vec::new();
@@ -260,6 +261,7 @@ impl ExchangeAdapter for BinanceAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -271,6 +273,7 @@ impl ExchangeAdapter for BinanceAdapter {
             declared,
             BinanceNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -294,13 +297,15 @@ impl ExchangeAdapter for BinanceAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = BinanceNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match BinanceDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

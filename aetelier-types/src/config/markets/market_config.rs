@@ -56,6 +56,8 @@ use crate::errors::ConfigError;
 use crate::onchain::MatchRole;
 use crate::synchronizers::ClockMode;
 
+use super::worker_symbol::{WorkerSymbol, WorkerSymbolError};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Root config
 // ─────────────────────────────────────────────────────────────────────────────
@@ -97,9 +99,25 @@ pub struct ExchangeSection {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SymbolSection {
     /// Trading pair (e.g. `"BTCUSDT"`).
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
     /// Which event drives the grid clock.
     pub sync_mode: SyncMode,
+}
+
+impl SymbolSection {
+    pub fn resolve(&self, exchange: &str) -> Result<WorkerSymbol, WorkerSymbolError> {
+        WorkerSymbol::resolve(
+            exchange,
+            Some(&self.name),
+            self.base.as_deref(),
+            self.quote.as_deref(),
+        )
+    }
 }
 
 /// `[update_frequency]` — grid spacing expressed as value + unit.
@@ -524,14 +542,19 @@ impl MarketSnapshotConfig {
             })?;
         let config: Self =
             toml::from_str(&contents).map_err(|e| ConfigError::Parse(Box::new(e)))?;
-        Ok(config)
+        config.with_wire_symbol()
     }
 
     /// Parse from an in-memory TOML string (works in native and WASM).
     pub fn from_toml_str(contents: &str) -> Result<Self, ConfigError> {
         let config: Self =
             toml::from_str(contents).map_err(|e| ConfigError::Parse(Box::new(e)))?;
-        Ok(config)
+        config.with_wire_symbol()
+    }
+
+    fn with_wire_symbol(mut self) -> Result<Self, ConfigError> {
+        self.symbol.name = self.symbol.resolve(&self.exchange.name)?.wire;
+        Ok(self)
     }
 
     /// Convert [`UpdateFrequency`] to a grid period in microseconds (the

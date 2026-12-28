@@ -65,6 +65,7 @@ use super::market_config::{
     DataTypesSection, ExchangeSection, LogsSection, MarketSnapshotConfig, OutputSection,
     PipelineSection, SymbolSection, SyncMode, UpdateFrequency,
 };
+use super::worker_symbol::{WorkerSymbol, WorkerSymbolError};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Root manifest
@@ -122,7 +123,12 @@ pub struct WorkerEntry {
     /// Target exchange (e.g. `"bybit"`).
     pub exchange: String,
     /// Trading pair (e.g. `"BTCUSDT"`).
-    pub symbol: String,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
     /// Override the default sync mode for this worker.
     pub sync_mode: Option<SyncMode>,
 }
@@ -158,6 +164,7 @@ impl WorkerManifest {
             })?;
         let manifest: Self =
             toml::from_str(&contents).map_err(|e| ConfigError::Parse(Box::new(e)))?;
+        manifest.admit_symbols()?;
         Ok(manifest)
     }
 
@@ -165,7 +172,15 @@ impl WorkerManifest {
     pub fn from_toml_str(contents: &str) -> Result<Self, ConfigError> {
         let manifest: Self =
             toml::from_str(contents).map_err(|e| ConfigError::Parse(Box::new(e)))?;
+        manifest.admit_symbols()?;
         Ok(manifest)
+    }
+
+    fn admit_symbols(&self) -> Result<(), ConfigError> {
+        for worker in &self.workers {
+            worker.resolve_symbol()?;
+        }
+        Ok(())
     }
 
     /// Resolve every [`WorkerEntry`] into a fully-specified
@@ -184,6 +199,15 @@ impl WorkerManifest {
 }
 
 impl WorkerEntry {
+    fn resolve_symbol(&self) -> Result<WorkerSymbol, WorkerSymbolError> {
+        WorkerSymbol::resolve(
+            &self.exchange,
+            self.symbol.as_deref(),
+            self.base.as_deref(),
+            self.quote.as_deref(),
+        )
+    }
+
     /// Merge this worker entry with shared defaults to produce a
     /// fully-specified [`MarketSnapshotConfig`].
     ///
@@ -194,12 +218,18 @@ impl WorkerEntry {
         defaults: &DefaultsSection,
         output: &ManifestOutputSection,
     ) -> MarketSnapshotConfig {
+        let symbol = self.resolve_symbol().map_or_else(
+            |_| self.symbol.clone().unwrap_or_default(),
+            |resolved| resolved.wire,
+        );
         MarketSnapshotConfig {
             exchange: ExchangeSection {
                 name: self.exchange.clone(),
             },
             symbol: SymbolSection {
-                name: self.symbol.clone(),
+                name: symbol.clone(),
+                base: self.base.clone(),
+                quote: self.quote.clone(),
                 sync_mode: self.sync_mode.unwrap_or(defaults.sync_mode),
             },
             update_frequency: defaults.update_frequency.clone(),
@@ -208,7 +238,7 @@ impl WorkerEntry {
             },
             datatypes: defaults.datatypes.clone(),
             output: OutputSection {
-                dir: format!("{}/{}/{}", output.base_dir, self.exchange, self.symbol,),
+                dir: format!("{}/{}/{}", output.base_dir, self.exchange, symbol),
             },
             logs: defaults.logs.clone(),
         }
