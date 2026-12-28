@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use super::budget::{ConnectionBudget, SourceMetrics};
 use super::model::{DomainEvent, ReconstructionModel};
-use super::symbol::SymbolCodec;
+use super::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::clients::disconnect::DisconnectReason;
 
 /// Static, data-only description of a venue, versioned via `schema_version` /
@@ -126,6 +126,7 @@ pub trait ExchangeAdapter: Send + Sync + 'static {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: aetelier_types::config::markets::market_config::DeclaredSet,
         tx: tokio::sync::mpsc::Sender<DomainEvent>,
         shutdown: tokio::sync::watch::Receiver<bool>,
@@ -136,12 +137,13 @@ pub trait ExchangeAdapter: Send + Sync + 'static {
         &self,
         _environment: aetelier_types::exchanges::VenueEnvironment,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: aetelier_types::config::markets::market_config::DeclaredSet,
         tx: tokio::sync::mpsc::Sender<DomainEvent>,
         shutdown: tokio::sync::watch::Receiver<bool>,
         metrics: SourceMetrics,
     ) -> tokio::task::JoinHandle<TaskExit> {
-        self.spawn(symbols, declared, tx, shutdown, metrics)
+        self.spawn(symbols, pairs, declared, tx, shutdown, metrics)
     }
 
     /// Decode and normalize one raw wire frame OFFLINE — the same
@@ -164,7 +166,15 @@ pub trait ExchangeAdapter: Send + Sync + 'static {
 
     fn replay_frame(
         &self,
+        raw: &str,
+    ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
+        self.replay_frame_with(raw, &ConfiguredPairs::default())
+    }
+
+    fn replay_frame_with(
+        &self,
         _raw: &str,
+        _pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         Err(Box::new(crate::errors::ExchangeError::Unsupported(
             format!("offline replay not implemented for venue '{}'", self.id()),

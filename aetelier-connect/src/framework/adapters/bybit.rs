@@ -22,7 +22,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{AckOutcome, Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::bybit::decoder::BybitDecoder;
 use crate::sources::bybit::events::BybitWssEvent;
 use crate::sources::bybit::responses::BybitTradeData;
@@ -127,6 +127,7 @@ impl ProtocolHooks for BybitHooks {
 #[derive(Default)]
 pub struct BybitNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl Normalizer for BybitNormalizer {
@@ -152,7 +153,7 @@ impl Normalizer for BybitNormalizer {
             // `normalize_trade`.
             BybitWssEvent::TradeData(trades) => trades
                 .into_iter()
-                .filter_map(|t| normalize_trade(t, &self.metrics))
+                .filter_map(|t| normalize_trade(t, &self.pairs, &self.metrics))
                 .collect(),
 
             // Liquidations / tickers are out of the public-LOB+Trades scope; the
@@ -167,8 +168,12 @@ impl Normalizer for BybitNormalizer {
 /// Map one decoded `publicTrade` fill to a `DomainEvent::Trade`. Bybit's `S` is
 /// the taker side (`"Buy"`/`"Sell"`), parsed via `TradeSide::from_str_loose`.
 /// Every dropped fill bumps `dropped_frames`.
-fn normalize_trade(t: BybitTradeData, metrics: &SourceMetrics) -> Option<DomainEvent> {
-    let Some(pair) = BYBIT_CODEC.decode(&t.symbol) else {
+fn normalize_trade(
+    t: BybitTradeData,
+    pairs: &ConfiguredPairs,
+    metrics: &SourceMetrics,
+) -> Option<DomainEvent> {
+    let Some(pair) = pairs.decode(&BYBIT_CODEC, &t.symbol) else {
         tracing::warn!(symbol = %t.symbol, "bybit.trade.bad_symbol");
         metrics.add_dropped_frames(1);
         return None;
@@ -255,6 +260,7 @@ impl ExchangeAdapter for BybitAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -266,6 +272,7 @@ impl ExchangeAdapter for BybitAdapter {
             declared,
             BybitNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -289,13 +296,15 @@ impl ExchangeAdapter for BybitAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = BybitNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match BybitDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

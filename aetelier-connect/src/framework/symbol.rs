@@ -4,6 +4,8 @@
 use aetelier_types::Instrument;
 use aetelier_types::onchain::{Chain, ChainAddress};
 use aetelier_types::trading_pair::TradingPair;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How a venue spells a trading pair on the wire.
 #[derive(Debug, Clone)]
@@ -105,6 +107,52 @@ impl SymbolCodec {
         } else {
             s.to_lowercase()
         }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfiguredPairs(Arc<HashMap<String, TradingPair>>);
+
+impl ConfiguredPairs {
+    pub fn for_instrument(wire_symbol: &str, instrument: &Instrument) -> Self {
+        instrument
+            .as_pair()
+            .map(|pair| (wire_symbol.to_string(), pair.clone()))
+            .into_iter()
+            .collect()
+    }
+
+    pub fn get(&self, raw: &str) -> Option<&TradingPair> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(raw).or_else(|| self.0.get(&raw.to_uppercase()))
+    }
+
+    pub fn decode(&self, codec: &SymbolCodec, raw: &str) -> Option<TradingPair> {
+        self.get(raw).cloned().or_else(|| codec.decode(raw))
+    }
+
+    pub fn decode_instrument(
+        &self,
+        codec: &SymbolCodec,
+        raw: &str,
+    ) -> Option<Instrument> {
+        self.get(raw)
+            .cloned()
+            .map(Instrument::Pair)
+            .or_else(|| codec.decode_instrument(raw))
+    }
+}
+
+impl FromIterator<(String, TradingPair)> for ConfiguredPairs {
+    fn from_iter<I: IntoIterator<Item = (String, TradingPair)>>(pairs: I) -> Self {
+        Self(Arc::new(
+            pairs
+                .into_iter()
+                .map(|(wire, pair)| (wire.to_uppercase(), pair))
+                .collect(),
+        ))
     }
 }
 

@@ -29,7 +29,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 
 use crate::sources::poloniex::decoder::PoloniexDecoder;
 use crate::sources::poloniex::events::PoloniexWssEvent;
@@ -109,6 +109,7 @@ impl ProtocolHooks for PoloniexHooks {
 #[derive(Default)]
 pub struct PoloniexNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl PoloniexNormalizer {
@@ -155,7 +156,7 @@ impl Normalizer for PoloniexNormalizer {
                 .data
                 .into_iter()
                 .filter_map(|t| {
-                    let Some(pair) = POLONIEX_CODEC.decode(&t.symbol) else {
+                    let Some(pair) = self.pairs.decode(&POLONIEX_CODEC, &t.symbol) else {
                         tracing::warn!(symbol = %t.symbol, "poloniex.trade.bad_symbol");
                         self.metrics.add_dropped_frames(1);
                         return None;
@@ -246,6 +247,7 @@ impl ExchangeAdapter for PoloniexAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -257,6 +259,7 @@ impl ExchangeAdapter for PoloniexAdapter {
             declared,
             PoloniexNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -280,13 +283,15 @@ impl ExchangeAdapter for PoloniexAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = PoloniexNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match PoloniexDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

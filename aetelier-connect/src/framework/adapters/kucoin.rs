@@ -29,7 +29,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, Prepared, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 use crate::sources::kucoin::decoder::KucoinDecoder;
 use crate::sources::kucoin::events::KucoinWssEvent;
 use crate::sources::kucoin::responses::orderbooks::KucoinChange;
@@ -177,6 +177,7 @@ impl ProtocolHooks for KucoinHooks {
 #[derive(Default)]
 pub struct KucoinNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl Normalizer for KucoinNormalizer {
@@ -201,7 +202,7 @@ impl Normalizer for KucoinNormalizer {
                 })]
             }
             KucoinWssEvent::Match(m) => {
-                let Some(pair) = KUCOIN_CODEC.decode(&m.symbol) else {
+                let Some(pair) = self.pairs.decode(&KUCOIN_CODEC, &m.symbol) else {
                     tracing::warn!(symbol = %m.symbol, "kucoin.trade.bad_symbol");
                     self.metrics.add_dropped_frames(1);
                     return Vec::new();
@@ -300,6 +301,7 @@ impl ExchangeAdapter for KucoinAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -314,6 +316,7 @@ impl ExchangeAdapter for KucoinAdapter {
             declared,
             KucoinNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -337,13 +340,15 @@ impl ExchangeAdapter for KucoinAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = KucoinNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match KucoinDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

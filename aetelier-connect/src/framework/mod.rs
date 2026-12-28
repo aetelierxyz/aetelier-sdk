@@ -25,6 +25,7 @@ pub mod entrepot;
 pub mod feed;
 #[cfg(feature = "grpc")]
 pub mod grpc;
+pub mod instruments;
 pub mod model;
 pub mod onchain;
 #[cfg(feature = "private")]
@@ -43,6 +44,7 @@ pub use budget::{
     BufferOverflow, ConnectionBudget, RateWindow, SourceMetrics, StreamBudget,
 };
 pub use feed::{Feed, FeedDatatype, FeedId, FeedState};
+pub use instruments::{VenueInstrument, list_instruments, lists_instruments};
 pub use model::{
     BookOutput, ChecksumFmt, DomainEvent, Normalizer, OrderBookState,
     ReconstructionModel, RecoveryAction, ResyncNeeded, SeqPredicate, SnapshotSource,
@@ -58,5 +60,5 @@ pub use slotbook::{
     SlotBookCounters, SlotBookState, SlotGap, SlotPosition, SlotSeal, SlotTick,
     SourcedSlotbook, TxApply,
 };
-pub use symbol::SymbolCodec;
+pub use symbol::{ConfiguredPairs, SymbolCodec};
 pub use transport::WssTransport;

@@ -30,7 +30,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 
 use crate::sources::bitget::decoder::BitgetDecoder;
 use crate::sources::bitget::events::BitgetWssEvent;
@@ -114,6 +114,7 @@ impl ProtocolHooks for BitgetHooks {
 #[derive(Default)]
 pub struct BitgetNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
 }
 
 impl BitgetNormalizer {
@@ -164,7 +165,8 @@ impl Normalizer for BitgetNormalizer {
                     .collect()
             }
             BitgetWssEvent::Trade(frame) => {
-                let Some(pair) = BITGET_CODEC.decode(&frame.arg.inst_id) else {
+                let Some(pair) = self.pairs.decode(&BITGET_CODEC, &frame.arg.inst_id)
+                else {
                     tracing::warn!(symbol = %frame.arg.inst_id, "bitget.trade.bad_symbol");
                     self.metrics.add_dropped_frames(1);
                     return Vec::new();
@@ -267,6 +269,7 @@ impl ExchangeAdapter for BitgetAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -278,6 +281,7 @@ impl ExchangeAdapter for BitgetAdapter {
             declared,
             BitgetNormalizer {
                 metrics: metrics.clone(),
+                pairs,
             },
             tx,
             shutdown,
@@ -301,13 +305,15 @@ impl ExchangeAdapter for BitgetAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
         let normalizer = BitgetNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: pairs.clone(),
         };
         match BitgetDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),

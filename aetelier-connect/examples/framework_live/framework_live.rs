@@ -78,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         let (recon_tx, mut recon_rx) = mpsc::channel(4096);
         let adapter_handle = adapter.spawn(
             wire_symbols.clone(),
+            Default::default(),
             aetelier_connect::framework::protocol::DeclaredSet::all(),
             dev_tx,
             shutdown_rx.clone(),

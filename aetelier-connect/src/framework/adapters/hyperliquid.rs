@@ -17,7 +17,7 @@ use crate::framework::model::{
 use crate::framework::protocol::DeclaredSet;
 use crate::framework::protocol::{AckOutcome, Heartbeat, ProtocolHooks};
 use crate::framework::registry::{ExchangeAdapter, ExchangeProfile, TaskExit};
-use crate::framework::symbol::SymbolCodec;
+use crate::framework::symbol::{ConfiguredPairs, SymbolCodec};
 
 use crate::sources::hyperliquid::decoder::HyperliquidDecoder;
 use crate::sources::hyperliquid::events::HyperliquidWssEvent;
@@ -180,6 +180,7 @@ fn declared_channels(declared: &DeclaredSet) -> Vec<&'static str> {
 
 pub struct HyperliquidNormalizer {
     pub metrics: SourceMetrics,
+    pub pairs: ConfiguredPairs,
     pub declared: DeclaredSet,
 }
 
@@ -187,6 +188,7 @@ impl Default for HyperliquidNormalizer {
     fn default() -> Self {
         Self {
             metrics: SourceMetrics::default(),
+            pairs: ConfiguredPairs::default(),
             declared: DeclaredSet::all(),
         }
     }
@@ -225,7 +227,7 @@ impl Normalizer for HyperliquidNormalizer {
             }
             HyperliquidWssEvent::Trades(trades) => trades
                 .into_iter()
-                .filter_map(|t| normalize_trade(t, &self.metrics))
+                .filter_map(|t| normalize_trade(t, &self.pairs, &self.metrics))
                 .collect(),
             HyperliquidWssEvent::AssetCtx(msg) => self.normalize_asset_ctx(msg),
         }
@@ -238,7 +240,7 @@ impl HyperliquidNormalizer {
         msg: crate::sources::hyperliquid::responses::HyperliquidAssetCtxMsg,
     ) -> Vec<DomainEvent> {
         use aetelier_types::config::markets::market_config::DeclaredDatatype as DD;
-        let Some(pair) = HYPERLIQUID_CODEC.decode(&msg.coin) else {
+        let Some(pair) = self.pairs.decode(&HYPERLIQUID_CODEC, &msg.coin) else {
             tracing::warn!(symbol = %msg.coin, "hyperliquid.asset_ctx.bad_symbol");
             self.metrics.add_dropped_frames(1);
             return Vec::new();
@@ -317,9 +319,10 @@ impl HyperliquidNormalizer {
 
 fn normalize_trade(
     t: crate::sources::hyperliquid::responses::HyperliquidTrade,
+    pairs: &ConfiguredPairs,
     metrics: &SourceMetrics,
 ) -> Option<DomainEvent> {
-    let Some(pair) = HYPERLIQUID_CODEC.decode(&t.coin) else {
+    let Some(pair) = pairs.decode(&HYPERLIQUID_CODEC, &t.coin) else {
         tracing::warn!(symbol = %t.coin, "hyperliquid.trade.bad_symbol");
         metrics.add_dropped_frames(1);
         return None;
@@ -385,6 +388,7 @@ fn now_us() -> u64 {
 async fn settlement_poller(
     environment: VenueEnvironment,
     symbols: Vec<String>,
+    pairs: ConfiguredPairs,
     tx: mpsc::Sender<DomainEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -413,7 +417,15 @@ async fn settlement_poller(
             let mut sent: Option<usize> = None;
             while attempts < 2 {
                 attempts += 1;
-                match fetch_settlements(&client, environment, symbol, start_ms, &tx).await
+                match fetch_settlements(
+                    &client,
+                    environment,
+                    symbol,
+                    &pairs,
+                    start_ms,
+                    &tx,
+                )
+                .await
                 {
                     Ok(n) => {
                         sent = Some(n);
@@ -465,6 +477,7 @@ async fn fetch_settlements(
     client: &reqwest::Client,
     environment: VenueEnvironment,
     symbol: &str,
+    pairs: &ConfiguredPairs,
     start_ms: u64,
     tx: &mpsc::Sender<DomainEvent>,
 ) -> Result<usize, String> {
@@ -491,7 +504,7 @@ async fn fetch_settlements(
     let local_ts_us = now_us();
     let mut sent = 0usize;
     for row in rows {
-        let Some(pair) = HYPERLIQUID_CODEC.decode(&row.coin) else {
+        let Some(pair) = pairs.decode(&HYPERLIQUID_CODEC, &row.coin) else {
             continue;
         };
         let Ok(rate) = row.funding_rate.parse::<rust_decimal::Decimal>() else {
@@ -598,6 +611,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     fn spawn(
         &self,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -606,6 +620,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         self.spawn_env(
             VenueEnvironment::Production,
             symbols,
+            pairs,
             declared,
             tx,
             shutdown,
@@ -617,6 +632,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         &self,
         environment: VenueEnvironment,
         symbols: Vec<String>,
+        pairs: ConfiguredPairs,
         declared: DeclaredSet,
         tx: mpsc::Sender<DomainEvent>,
         shutdown: watch::Receiver<bool>,
@@ -626,6 +642,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let poll_settlements = declared.contains(DD::FundingRates);
         let normalizer = HyperliquidNormalizer {
             metrics: metrics.clone(),
+            pairs: pairs.clone(),
             declared: declared.clone(),
         };
         let poller_symbols = symbols.clone();
@@ -636,6 +653,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
                 tokio::spawn(settlement_poller(
                     environment,
                     poller_symbols,
+                    pairs,
                     poller_tx,
                     poller_shutdown,
                 ))
@@ -674,12 +692,16 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .collect()
     }
 
-    fn replay_frame(
+    fn replay_frame_with(
         &self,
         raw: &str,
+        pairs: &ConfiguredPairs,
     ) -> Result<Vec<DomainEvent>, Box<crate::errors::ExchangeError>> {
         use crate::clients::wss::WssDecoder;
-        let normalizer = HyperliquidNormalizer::default();
+        let normalizer = HyperliquidNormalizer {
+            pairs: pairs.clone(),
+            ..Default::default()
+        };
         match HyperliquidDecoder::decode(raw)? {
             Some(event) => Ok(normalizer.normalize(event)),
             None => Ok(Vec::new()),
@@ -979,6 +1001,7 @@ mod tests {
         let event = HyperliquidDecoder::decode(CTX_FRAME).unwrap().unwrap();
         let normalizer = HyperliquidNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: ConfiguredPairs::default(),
             declared: DeclaredSet::only(DD::FundingRates),
         };
         let evs = normalizer.normalize(event);
@@ -988,6 +1011,7 @@ mod tests {
         let event = HyperliquidDecoder::decode(CTX_FRAME).unwrap().unwrap();
         let normalizer = HyperliquidNormalizer {
             metrics: SourceMetrics::default(),
+            pairs: ConfiguredPairs::default(),
             declared: DeclaredSet::only(DD::Orderbook),
         };
         assert!(normalizer.normalize(event).is_empty());

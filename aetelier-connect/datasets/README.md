@@ -46,6 +46,8 @@ conformance cycles; hyperliquid captured 2026-08-05 (cycle #5).
 | okx | `okx/books_btcusdt.jsonl` | WSS book (CRC32 reference) | 59 | 50K |
 | poloniex | `poloniex/btcusdt_book_trade.jsonl` | WSS book + trade | 700 | 145K |
 | upbit | `upbit/krwbtc_book_trade.jsonl` | WSS full-book + trade | 250 | 560K |
+| 12 spot venues | `<venue>/instruments.json` | REST instrument list, trimmed to a few whole rows (captured 2026-12-28) | 1 | 1K–9K |
+| hyperliquid | `hyperliquid/perp_metas.json`, `hyperliquid/spot_meta.json` | REST `allPerpMetas` and `spotMeta`, trimmed to a few markets and the collateral tokens they name (captured 2026-12-28) | 2 | 5K, 1K |
 
 The `books_*` captures (kraken, okx) carry real per-frame CRC32 checksums and
 bless the checksum algorithms in `src/framework/checksum.rs`; the rest are
@@ -64,6 +66,10 @@ the book socket (level2 + heartbeats, the sequence-tracked one) and
 Binance's parity capture (REST snapshot + a depth/trade window whose
 `lastUpdateId` lands inside the delta stream) has a dedicated helper:
 `datasets/binance/capture.sh`.
+
+The `instruments.json` files are the answers of the public endpoints listed in
+`src/framework/instruments.rs`, fetched without a key. Rows were removed, no kept
+row was changed, and the envelope of each answer is as the venue sent it.
 
 Seed-alignment note: for sequence-seeded venues the seed must land *inside* the
 captured delta window, or offline reconstruction can't bridge to it. KuCoin's

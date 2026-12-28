@@ -195,4 +195,6 @@ pub enum ConfigError {
     /// The TOML contents could not be parsed into the config type.
     #[error("failed to parse config TOML: {0}")]
     Parse(Box<toml::de::Error>),
+    #[error("invalid config: {0}")]
+    Symbol(#[from] crate::config::markets::WorkerSymbolError),
 }
