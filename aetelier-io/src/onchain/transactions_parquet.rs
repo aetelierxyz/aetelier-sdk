@@ -1,9 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use aetelier_types::errors::PersistError;
-use aetelier_types::onchain::{ChainAddress, Transaction};
+use aetelier_types::onchain::{ChainAddress, TokenBalance, Transaction};
 
 pub const DATATYPE_DIR: &str = "transactions";
+
+pub const SCHEMA_ID: &str = "transactions.v2";
+
+const TOKEN_BALANCES: &str = "token_balances";
 
 #[cfg(feature = "parquet")]
 fn schema() -> arrow::datatypes::Schema {
@@ -45,6 +49,11 @@ fn schema() -> arrow::datatypes::Schema {
         Field::new("failure_instruction_data", DataType::Utf8, true),
         Field::new("failure_log_program_id", DataType::Utf8, true),
         Field::new("failure_log_message", DataType::Utf8, true),
+        Field::new(
+            TOKEN_BALANCES,
+            DataType::List(Arc::new(token_balance_item())),
+            true,
+        ),
     ])
 }
 
@@ -72,6 +81,72 @@ where
         }
     }
     builder.finish()
+}
+
+#[cfg(feature = "parquet")]
+fn token_balance_fields() -> arrow::datatypes::Fields {
+    use arrow::datatypes::{DataType, Field};
+
+    vec![
+        Field::new("account", DataType::Utf8, false),
+        Field::new("mint", DataType::Utf8, false),
+        Field::new("owner", DataType::Utf8, false),
+        Field::new("program_id", DataType::Utf8, false),
+        Field::new("decimals", DataType::UInt8, false),
+        Field::new("pre_amount", DataType::UInt64, true),
+        Field::new("post_amount", DataType::UInt64, true),
+    ]
+    .into()
+}
+
+#[cfg(feature = "parquet")]
+fn token_balance_item() -> arrow::datatypes::Field {
+    use arrow::datatypes::{DataType, Field};
+
+    Field::new("item", DataType::Struct(token_balance_fields()), false)
+}
+
+#[cfg(feature = "parquet")]
+fn token_balances_array(
+    records: &[Transaction],
+) -> Result<arrow::array::ListArray, PersistError> {
+    use arrow::array::{
+        ArrayRef, ListArray, StringArray, StructArray, UInt8Array, UInt64Array,
+    };
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    use std::sync::Arc;
+
+    let rows = || records.iter().map(|t| t.token_balances.as_deref());
+    let flat: Vec<&TokenBalance> = rows().flatten().flatten().collect();
+    let strs = |f: for<'a> fn(&'a TokenBalance) -> &'a str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(flat.iter().map(|b| f(b))))
+    };
+    let amounts = |f: fn(&TokenBalance) -> Option<u64>| -> ArrayRef {
+        Arc::new(flat.iter().map(|b| f(b)).collect::<UInt64Array>())
+    };
+    let items = StructArray::try_new(
+        token_balance_fields(),
+        vec![
+            strs(|b| b.account.as_str()),
+            strs(|b| b.mint.as_str()),
+            strs(|b| b.owner.as_str()),
+            strs(|b| b.program_id.as_str()),
+            Arc::new(UInt8Array::from_iter_values(
+                flat.iter().map(|b| b.decimals),
+            )),
+            amounts(|b| b.pre_amount),
+            amounts(|b| b.post_amount),
+        ],
+        None,
+    )
+    .map_err(crate::parquet_err::from_arrow)?;
+    ListArray::try_new(
+        Arc::new(token_balance_item()),
+        OffsetBuffer::from_lengths(rows().map(|row| row.map_or(0, <[_]>::len))),
+        Arc::new(items),
+        Some(rows().map(|row| row.is_some()).collect::<NullBuffer>()),
+    )
+    .map_err(crate::parquet_err::from_arrow)
 }
 
 #[cfg(feature = "parquet")]
@@ -162,6 +237,7 @@ pub fn write_transactions_parquet(
         }),
         failure_strs(|t| t.failure.as_ref().and_then(|f| f.log_program_id.as_deref())),
         failure_strs(|t| t.failure.as_ref().and_then(|f| f.log_message.as_deref())),
+        Arc::new(token_balances_array(records)?),
     ];
 
     let batch = RecordBatch::try_new(Arc::new(schema()), columns)
@@ -246,6 +322,75 @@ impl<'a> Columns<'a> {
         self.get(name)?
             .as_list_opt::<i32>()
             .ok_or_else(|| self.mismatch(name, "List<Utf8>"))
+    }
+
+    fn token_balances(&self) -> Result<Option<TokenBalances<'a>>, PersistError> {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{UInt8Type, UInt64Type};
+
+        if self.batch.column_by_name(TOKEN_BALANCES).is_none() {
+            return Ok(None);
+        }
+        let mismatch = || self.mismatch(TOKEN_BALANCES, "List<Struct>");
+        let rows = self.lists(TOKEN_BALANCES)?;
+        let items = rows.values().as_struct_opt().ok_or_else(mismatch)?;
+        let field = |name: &str| items.column_by_name(name).ok_or_else(mismatch);
+        let strs = |name: &str| field(name)?.as_string_opt::<i32>().ok_or_else(mismatch);
+        let amounts = |name: &str| {
+            field(name)?
+                .as_primitive_opt::<UInt64Type>()
+                .ok_or_else(mismatch)
+        };
+        Ok(Some(TokenBalances {
+            rows,
+            account: strs("account")?,
+            mint: strs("mint")?,
+            owner: strs("owner")?,
+            program_id: strs("program_id")?,
+            decimals: field("decimals")?
+                .as_primitive_opt::<UInt8Type>()
+                .ok_or_else(mismatch)?,
+            pre_amount: amounts("pre_amount")?,
+            post_amount: amounts("post_amount")?,
+        }))
+    }
+}
+
+#[cfg(feature = "parquet")]
+struct TokenBalances<'a> {
+    rows: &'a arrow::array::ListArray,
+    account: &'a arrow::array::StringArray,
+    mint: &'a arrow::array::StringArray,
+    owner: &'a arrow::array::StringArray,
+    program_id: &'a arrow::array::StringArray,
+    decimals: &'a arrow::array::UInt8Array,
+    pre_amount: &'a arrow::array::UInt64Array,
+    post_amount: &'a arrow::array::UInt64Array,
+}
+
+#[cfg(feature = "parquet")]
+impl TokenBalances<'_> {
+    fn row(&self, i: usize) -> Option<Vec<TokenBalance>> {
+        use arrow::array::Array;
+
+        if self.rows.is_null(i) {
+            return None;
+        }
+        let offsets = self.rows.value_offsets();
+        let balance = |at: usize| TokenBalance {
+            account: self.account.value(at).to_string(),
+            mint: self.mint.value(at).to_string(),
+            owner: self.owner.value(at).to_string(),
+            program_id: self.program_id.value(at).to_string(),
+            decimals: self.decimals.value(at),
+            pre_amount: opt_value(self.pre_amount, at, |at| self.pre_amount.value(at)),
+            post_amount: opt_value(self.post_amount, at, |at| self.post_amount.value(at)),
+        };
+        Some(
+            (offsets[i] as usize..offsets[i + 1] as usize)
+                .map(balance)
+                .collect(),
+        )
     }
 }
 
@@ -334,6 +479,7 @@ pub fn read_transactions_parquet(path: &Path) -> Result<Vec<Transaction>, Persis
         let f_ix_data = cols.strs("failure_instruction_data")?;
         let f_log_program = cols.strs("failure_log_program_id")?;
         let f_log_message = cols.strs("failure_log_message")?;
+        let balances = cols.token_balances()?;
 
         let base = records.len();
         let parse_err = |i: usize, what: &str, value: &str| {
@@ -397,6 +543,7 @@ pub fn read_transactions_parquet(path: &Path) -> Result<Vec<Transaction>, Persis
                 account_keys: list_row(account_keys, i, "account_keys", path)?
                     .unwrap_or_default(),
                 log_messages: list_row(logs, i, "log_messages", path)?,
+                token_balances: balances.as_ref().and_then(|balances| balances.row(i)),
                 failure,
             });
         }

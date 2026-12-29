@@ -2176,13 +2176,13 @@ pub fn tx_invariants(desc: &VenueConformance) -> Outcome {
             }
             let path = dir.path().join(format!("{i}.parquet"));
             write_transactions_parquet(&rows, &path).map_err(|e| {
-                Outcome::Fail(format!("{file}: transactions.v1 write: {e}"))
+                Outcome::Fail(format!("{file}: transactions.v2 write: {e}"))
             })?;
             let read = read_transactions_parquet(&path).map_err(|e| {
-                Outcome::Fail(format!("{file}: transactions.v1 read: {e}"))
+                Outcome::Fail(format!("{file}: transactions.v2 read: {e}"))
             })?;
             ensure(read == rows, || {
-                format!("{file}: the transactions.v1 file reads back other rows")
+                format!("{file}: the transactions.v2 file reads back other rows")
             })?;
             let reread = check_transactions(&read);
             ensure(reread.passed(), || {

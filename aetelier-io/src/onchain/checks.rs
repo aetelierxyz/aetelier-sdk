@@ -148,6 +148,7 @@ mod tests {
             signers: Vec::new(),
             account_keys: Vec::new(),
             log_messages: None,
+            token_balances: None,
             failure: None,
         }
     }

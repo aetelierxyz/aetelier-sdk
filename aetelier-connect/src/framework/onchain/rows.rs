@@ -52,6 +52,7 @@ pub fn transaction_rows<'f>(
         signers: tx.signers().iter().map(ChainAddress::to_base58).collect(),
         account_keys: tx.account_keys().map(ChainAddress::to_base58).collect(),
         log_messages: None,
+        token_balances: Some(tx.token_balances.clone()),
         failure: tx.failure(),
     };
     matched
@@ -87,7 +88,7 @@ mod tests {
     use crate::framework::slotbook::{
         BlockMeta, CoverageStart, SlotBookConfig, SourcedSlotbook,
     };
-    use aetelier_types::onchain::TransactionVersion;
+    use aetelier_types::onchain::{TokenBalance, TransactionVersion};
 
     const BLOCKHASH: &str = "4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZAMdL4VZHirAn";
 
@@ -204,6 +205,31 @@ mod tests {
         silent.log_messages = None;
         let rows = transaction_rows(block(380_000_000), &silent, &[keep], context());
         assert_eq!(rows[0].log_messages, None);
+    }
+
+    #[test]
+    fn every_matched_row_carries_the_token_balances() {
+        let mut tx = decoded(0);
+        tx.token_balances = vec![TokenBalance {
+            account: key(3).to_base58(),
+            mint: key(8).to_base58(),
+            owner: key(1).to_base58(),
+            program_id: key(4).to_base58(),
+            decimals: 6,
+            pre_amount: Some(10),
+            post_amount: Some(4),
+        }];
+        let watch = [
+            watching(key(1), MatchRole::AccountKey),
+            watching(key(2), MatchRole::AccountKey),
+        ];
+        let rows = transaction_rows(block(380_000_000), &tx, &watch, context());
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.token_balances.as_ref(), Some(&tx.token_balances));
+        }
+        let rows = transaction_rows(block(380_000_000), &decoded(1), &watch, context());
+        assert_eq!(rows[0].token_balances, Some(Vec::new()));
     }
 
     #[test]

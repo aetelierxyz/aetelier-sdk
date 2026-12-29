@@ -1,8 +1,11 @@
-use aetelier_types::onchain::{Chain, ChainAddress, PUBKEY_LEN};
+use std::collections::BTreeMap;
+
+use aetelier_types::onchain::{Chain, ChainAddress, PUBKEY_LEN, TokenBalance};
 use solana_transaction_error::TransactionError;
 use yellowstone_grpc_proto::prelude::{
     SubscribeUpdate, SubscribeUpdateBlockMeta, SubscribeUpdateTransaction,
-    SubscribeUpdateTransactionInfo, subscribe_update::UpdateOneof,
+    SubscribeUpdateTransactionInfo, TokenBalance as WireBalance,
+    subscribe_update::UpdateOneof,
 };
 
 use crate::framework::onchain::{
@@ -38,6 +41,12 @@ pub enum MalformedTransaction {
         list: &'static str,
         index: usize,
         len: usize,
+    },
+    #[error("{list} entry {index} has an invalid {field}")]
+    TokenBalance {
+        list: &'static str,
+        index: usize,
+        field: &'static str,
     },
 }
 
@@ -95,6 +104,19 @@ pub fn decode_transaction(
         "transaction.transaction.message.header",
     ))?;
     let meta = meta.ok_or(MalformedTransaction::Missing("transaction.meta"))?;
+    let static_keys = keys("account_keys", message.account_keys)?;
+    let loaded_writable =
+        keys("loaded_writable_addresses", meta.loaded_writable_addresses)?;
+    let loaded_readonly =
+        keys("loaded_readonly_addresses", meta.loaded_readonly_addresses)?;
+    let accounts: Vec<ChainAddress> = static_keys
+        .iter()
+        .chain(&loaded_writable)
+        .chain(&loaded_readonly)
+        .copied()
+        .collect();
+    let token_balances =
+        token_balances(&accounts, meta.pre_token_balances, meta.post_token_balances)?;
     Ok(DecodedTransaction {
         signature,
         is_vote,
@@ -109,15 +131,9 @@ pub fn decode_transaction(
             num_readonly_signed_accounts: header.num_readonly_signed_accounts,
             num_readonly_unsigned_accounts: header.num_readonly_unsigned_accounts,
         },
-        static_keys: keys("account_keys", message.account_keys)?,
-        loaded_writable: keys(
-            "loaded_writable_addresses",
-            meta.loaded_writable_addresses,
-        )?,
-        loaded_readonly: keys(
-            "loaded_readonly_addresses",
-            meta.loaded_readonly_addresses,
-        )?,
+        static_keys,
+        loaded_writable,
+        loaded_readonly,
         instructions: message
             .instructions
             .into_iter()
@@ -131,6 +147,7 @@ pub fn decode_transaction(
         cost_units: meta.cost_units,
         error: meta.err.map(|err| execution_error(err.err)),
         log_messages: (!meta.log_messages_none).then_some(meta.log_messages),
+        token_balances,
         receipt,
     })
 }
@@ -182,6 +199,61 @@ fn keys(
         .collect()
 }
 
+fn token_balances(
+    accounts: &[ChainAddress],
+    pre: Vec<WireBalance>,
+    post: Vec<WireBalance>,
+) -> Result<Vec<TokenBalance>, MalformedTransaction> {
+    let mut merged: BTreeMap<_, [Option<u64>; 2]> = BTreeMap::new();
+    for (side, list, balances) in [
+        (0, "pre_token_balances", pre),
+        (1, "post_token_balances", post),
+    ] {
+        for (index, balance) in balances.into_iter().enumerate() {
+            let invalid =
+                |field| MalformedTransaction::TokenBalance { list, index, field };
+            let account = *accounts
+                .get(balance.account_index as usize)
+                .ok_or_else(|| invalid("account_index"))?;
+            let amount = balance
+                .ui_token_amount
+                .ok_or_else(|| invalid("ui_token_amount"))?;
+            let decimals =
+                u8::try_from(amount.decimals).map_err(|_| invalid("decimals"))?;
+            let raw = amount
+                .amount
+                .parse::<u64>()
+                .map_err(|_| invalid("amount"))?;
+            let key = (
+                balance.account_index,
+                account,
+                balance.mint,
+                balance.owner,
+                balance.program_id,
+                decimals,
+            );
+            merged.entry(key).or_default()[side] = Some(raw);
+        }
+    }
+    Ok(merged
+        .into_iter()
+        .map(
+            |((_, account, mint, owner, program_id, decimals), amounts)| {
+                let [pre_amount, post_amount] = amounts;
+                TokenBalance {
+                    account: account.to_base58(),
+                    mint,
+                    owner,
+                    program_id,
+                    decimals,
+                    pre_amount,
+                    post_amount,
+                }
+            },
+        )
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,8 +277,9 @@ mod tests {
         SubscribeUpdateAccount, SubscribeUpdateBlock, SubscribeUpdateBlockFooter,
         SubscribeUpdateEntry, SubscribeUpdateEntryUpdateParent, SubscribeUpdatePing,
         SubscribeUpdatePong, SubscribeUpdateSlot, SubscribeUpdateTransactionStatus,
-        Transaction as WireTransaction, TransactionConfig as WireConfig,
-        TransactionError as WireError, TransactionStatusMeta as WireMeta, UnixTimestamp,
+        TokenBalance as WireBalance, Transaction as WireTransaction,
+        TransactionConfig as WireConfig, TransactionError as WireError,
+        TransactionStatusMeta as WireMeta, UiTokenAmount, UnixTimestamp,
     };
     use yellowstone_grpc_proto::prost::Message as _;
 
@@ -628,6 +701,122 @@ mod tests {
         };
         assert_eq!((update.slot, update.bank_id), (SLOT, 4));
         assert_eq!(update.decoded.expect("well-formed").receipt, receipt);
+    }
+
+    fn wire_balance(
+        account_index: u32,
+        mint: &str,
+        owner: &str,
+        amount: &str,
+    ) -> WireBalance {
+        WireBalance {
+            account_index,
+            mint: mint.to_string(),
+            ui_token_amount: Some(UiTokenAmount {
+                ui_amount: 0.0,
+                decimals: 6,
+                amount: amount.to_string(),
+                ui_amount_string: String::new(),
+            }),
+            owner: owner.to_string(),
+            program_id: "token".to_string(),
+        }
+    }
+
+    fn balance(
+        account: ChainAddress,
+        mint: &str,
+        owner: &str,
+        pre_amount: Option<u64>,
+        post_amount: Option<u64>,
+    ) -> TokenBalance {
+        TokenBalance {
+            account: account.to_base58(),
+            mint: mint.to_string(),
+            owner: owner.to_string(),
+            program_id: "token".to_string(),
+            decimals: 6,
+            pre_amount,
+            post_amount,
+        }
+    }
+
+    #[test]
+    fn token_balances_pair_pre_and_post_by_account_across_loaded_keys() {
+        let mut info = wire_info(1);
+        message_mut(&mut info).versioned = true;
+        let meta = meta_mut(&mut info);
+        meta.loaded_writable_addresses = vec![wire_key(key(5))];
+        meta.loaded_readonly_addresses = vec![wire_key(key(6))];
+        meta.pre_token_balances = vec![
+            wire_balance(5, "usdc", "pool", "8440880233"),
+            wire_balance(4, "brs", "pool", "193586046462"),
+            wire_balance(1, "brs", "closed", "7"),
+            wire_balance(3, "brs", "before", "9"),
+        ];
+        meta.post_token_balances = vec![
+            wire_balance(4, "brs", "pool", "197895779141"),
+            wire_balance(5, "usdc", "pool", "7686001745"),
+            wire_balance(2, "usdc", "opened", "18446744073709551615"),
+            wire_balance(3, "brs", "after", "9"),
+        ];
+        let balances = decode(info).token_balances;
+        assert_eq!(
+            balances,
+            vec![
+                balance(key(2), "brs", "closed", Some(7), None),
+                balance(key(3), "usdc", "opened", None, Some(u64::MAX)),
+                balance(key(4), "brs", "after", None, Some(9)),
+                balance(key(4), "brs", "before", Some(9), None),
+                balance(
+                    key(5),
+                    "brs",
+                    "pool",
+                    Some(193_586_046_462),
+                    Some(197_895_779_141)
+                ),
+                balance(
+                    key(6),
+                    "usdc",
+                    "pool",
+                    Some(8_440_880_233),
+                    Some(7_686_001_745)
+                ),
+            ]
+        );
+        assert_eq!(balances[4].delta(), 4_309_732_679);
+        assert_eq!(balances[5].delta(), -754_878_488);
+        assert_eq!(balances[0].delta(), -7);
+    }
+
+    #[test]
+    fn an_unreadable_token_balance_names_its_list_entry_and_field() {
+        let malformed = |bad: WireBalance| {
+            let mut info = wire_info(0);
+            meta_mut(&mut info).post_token_balances =
+                vec![wire_balance(0, "brs", "pool", "1"), bad];
+            decode_transaction(info, ReceiptStamp::default()).unwrap_err()
+        };
+        let good = wire_balance(1, "brs", "pool", "1");
+        let mut no_amount = good.clone();
+        no_amount.ui_token_amount = None;
+        let mut wide = good.clone();
+        wide.ui_token_amount.as_mut().expect("wire amount").decimals = 256;
+        for (bad, field) in [
+            (no_amount, "ui_token_amount"),
+            (wide, "decimals"),
+            (wire_balance(1, "brs", "pool", "1.5"), "amount"),
+            (wire_balance(4, "brs", "pool", "1"), "account_index"),
+        ] {
+            assert_eq!(
+                malformed(bad),
+                MalformedTransaction::TokenBalance {
+                    list: "post_token_balances",
+                    index: 1,
+                    field,
+                }
+            );
+        }
     }
 
     #[test]

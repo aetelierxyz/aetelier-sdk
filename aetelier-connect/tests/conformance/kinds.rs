@@ -1705,7 +1705,7 @@ pub const KINDS: &[Kind] = &[
         name: "tx_invariants",
         atlas: "DAT-TX-INV-4: Transaction::check_invariants and check_transactions (unique \
                 (address, signature), rising (slot, tx_index), record invariants) hold on \
-                every replayed row and on its transactions.v1 Parquet round trip",
+                every replayed row and on its transactions.v2 Parquet round trip",
         invariants: &["DAT-TX-INV-4"],
         run: super::stream::tx_invariants,
     },

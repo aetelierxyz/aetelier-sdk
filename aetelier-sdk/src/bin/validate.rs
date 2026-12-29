@@ -1547,6 +1547,7 @@ mod tests {
                 signers: Vec::new(),
                 account_keys: Vec::new(),
                 log_messages: None,
+                token_balances: None,
                 failure: None,
             })
             .collect()
@@ -2059,7 +2060,7 @@ mod tests {
                 t_max_us,
                 last_slot: Some(380_000_000),
                 last_block_height: Some(358_000_000),
-                schema_id: "transactions.v1".to_string(),
+                schema_id: "transactions.v2".to_string(),
             },
         )
         .unwrap();

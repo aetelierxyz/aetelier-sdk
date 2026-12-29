@@ -847,6 +847,7 @@ fn make_tx(block_time_us: u64, slot: u64, tx_index: u64) -> Transaction {
         signers: Vec::new(),
         account_keys: Vec::new(),
         log_messages: None,
+        token_balances: None,
         failure: None,
     }
 }
