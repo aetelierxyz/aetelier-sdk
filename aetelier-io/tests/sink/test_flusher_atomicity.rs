@@ -311,6 +311,7 @@ fn transactions_land_in_their_own_day_bounded_leaf() {
         signers: Vec::new(),
         account_keys: vec![address.to_string()],
         log_messages: None,
+        token_balances: None,
         failure: None,
     };
     let mut first = MarketSnapshot::empty(ts_us);
@@ -335,7 +336,7 @@ fn transactions_land_in_their_own_day_bounded_leaf() {
     let (entries, torn) = leaf_index::read_index(&leaf).unwrap();
     assert_eq!(torn, 0);
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].schema_id, "transactions.v1");
+    assert_eq!(entries[0].schema_id, "transactions.v2");
     assert_eq!(entries[0].rows, 3);
     let parsed = parse_file_name(&entries[0].filename).unwrap();
     assert_eq!(
@@ -417,6 +418,7 @@ fn jupiter_transaction(
         signers: Vec::new(),
         account_keys: vec![JUPITER.to_string()],
         log_messages: None,
+        token_balances: None,
         failure: None,
     }
 }
@@ -455,7 +457,7 @@ fn a_quiet_slot_window_appends_exactly_one_heartbeat_line() {
             "{{\"heartbeat\":true,\"symbol\":\"{JUPITER}\",\"rows\":0,\
              \"t_min_us\":1791321067000000,\"t_max_us\":1791321069000000,\
              \"last_slot\":380000123,\"last_block_height\":358000001,\
-             \"schema_id\":\"transactions.v1\"}}\n"
+             \"schema_id\":\"transactions.v2\"}}\n"
         )
     );
     let index = leaf_index::read_leaf_index(&leaf).unwrap();
@@ -492,7 +494,7 @@ fn a_quiet_window_without_a_slot_tick_writes_null_slots_in_the_flat_leaf() {
                 t_max_us: WINDOW_START_US + 1_000_000,
                 last_slot: None,
                 last_block_height: None,
-                schema_id: "transactions.v1".to_string(),
+                schema_id: "transactions.v2".to_string(),
             }],
             torn: 0,
         }
@@ -622,10 +624,10 @@ fn heartbeat_lines_are_neither_files_nor_torn() {
     lines.push_str(&format!(
         "{{\"heartbeat\":false,\"symbol\":\"{JUPITER}\",\"rows\":0,\"t_min_us\":0,\
          \"t_max_us\":0,\"last_slot\":null,\"last_block_height\":null,\
-         \"schema_id\":\"transactions.v1\"}}\n\
+         \"schema_id\":\"transactions.v2\"}}\n\
          {{\"heartbeat\":true}}\n\
          {{\"filename\":\"listed.parquet\",\"sha256\":\"\",\"rows\":1,\"t_min_us\":0,\
-         \"t_max_us\":0,\"schema_id\":\"transactions.v1\",\"heartbeat\":true}}\n\
+         \"t_max_us\":0,\"schema_id\":\"transactions.v2\",\"heartbeat\":true}}\n\
          {{\"heartbeat\":true,\"symbol\":\"JUP"
     ));
     std::fs::write(&index_path, lines).unwrap();

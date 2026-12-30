@@ -21,9 +21,11 @@ entry is edited only to correct a factual error, never to restate its scope.
 - 2026-12-18 · `feat/types-serialize-schemars` (#49) — aetelier-types 0.1.4: `SyncMode`, `TimeUnit` and `UpdateFrequency` serialize with their existing wire names, an optional `schemars` feature derives `JsonSchema` on them, and `TimeUnit` accepts `"µs"`.
 - 2026-12-19 · `feat/types-update-frequency-hardening` (#50) — aetelier-types 0.1.5: `GridFrequency` is the sync-grid spacing and refuses 0, with `ZeroGridFrequency` and conversions to and from `UpdateFrequency`; `MarketSnapshotConfig` and `WorkerManifest` refuse a 0 grid while `UpdateFrequency` accepts 0; nanoseconds round up to 1 µs; docs.rs builds with `schemars`; aetelier-connect `SyncSection.update_frequency` is a `GridFrequency` and `MarketWorkerConfig::from_legacy` returns a `Result`.
 - 2026-12-28 · `feat/base-quote` (#51) — a worker names its pair by `base` and `quote`, every frame carries that pair, and the SDK lists the instruments of the 13 exchanges.
+- 2026-12-29 · `feat/token-balances` — `transactions.v2` carries the token balances before and after each transaction.
 
 ### Added
 
+- `token_balances` on `Transaction` and in the `transactions` Parquet: account, mint, owner, token program, decimals, `pre_amount` and `post_amount` in raw units, null on the side where the account does not exist. `transactions` files and heartbeats carry `transactions.v2`; a `transactions.v1` file still reads, with `token_balances` absent.
 - `base` and `quote` on `MarketWorkerEntry`, `DataWorkerEntry`, `WorkerEntry` and `SymbolSection`, both or neither. `symbol` is optional on an exchange when they are set. A chain venue takes an address and refuses them; a worker with no instrument, or whose symbol cannot be split, fails at start-up instead of panicking.
 - `framework::ConfiguredPairs`: the pair of each wire symbol, passed to `ExchangeAdapter::spawn`, `spawn_env` and `replay_frame_with` and to `SourceRuntime::with_pairs`; a frame of a configured symbol is labelled with it and never with a suffix guess.
 - `framework::list_instruments`: the markets of one exchange from its public endpoint, with wire symbol, pair, status and trading flag, through the venue penalty gate.

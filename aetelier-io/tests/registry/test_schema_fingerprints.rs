@@ -164,6 +164,7 @@ mod fingerprints {
             signers: vec!["11111111111111111111111111111111".to_string()],
             account_keys: vec!["11111111111111111111111111111111".to_string()],
             log_messages: None,
+            token_balances: None,
             failure: None,
         }
     }

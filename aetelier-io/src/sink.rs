@@ -111,10 +111,18 @@ where
             rows,
             t_min_us,
             t_max_us,
-            schema_id: format!("{datatype}.v1"),
+            schema_id: schema_id(datatype),
         },
     )?;
     Ok(bytes)
+}
+
+fn schema_id(datatype: &str) -> String {
+    if datatype == crate::onchain::DATATYPE_DIR {
+        crate::onchain::SCHEMA_ID.to_string()
+    } else {
+        format!("{datatype}.v1")
+    }
 }
 
 fn grid_bounds(snapshots: &[MarketSnapshot]) -> (u64, u64) {
@@ -147,7 +155,7 @@ fn persist_heartbeat(
             t_max_us,
             last_slot: window.last_tick.map(|tick| tick.slot),
             last_block_height: window.last_tick.map(|tick| tick.block_height),
-            schema_id: format!("{datatype}.v1"),
+            schema_id: schema_id(datatype),
         },
     )
 }

@@ -159,6 +159,26 @@ pub struct TransactionFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenBalance {
+    pub account: String,
+    pub mint: String,
+    pub owner: String,
+    pub program_id: String,
+    pub decimals: u8,
+    #[serde(default)]
+    pub pre_amount: Option<u64>,
+    #[serde(default)]
+    pub post_amount: Option<u64>,
+}
+
+impl TokenBalance {
+    pub fn delta(&self) -> i128 {
+        i128::from(self.post_amount.unwrap_or(0))
+            - i128::from(self.pre_amount.unwrap_or(0))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     pub exchange: String,
     pub address: ChainAddress,
@@ -197,6 +217,8 @@ pub struct Transaction {
     pub account_keys: Vec<String>,
     #[serde(default)]
     pub log_messages: Option<Vec<String>>,
+    #[serde(default)]
+    pub token_balances: Option<Vec<TokenBalance>>,
     #[serde(default)]
     pub failure: Option<TransactionFailure>,
 }
@@ -261,6 +283,14 @@ impl Transaction {
                 "only v1 transactions carry a total priority fee",
             );
         }
+        if self
+            .token_balances
+            .iter()
+            .flatten()
+            .any(|balance| balance.pre_amount.is_none() && balance.post_amount.is_none())
+        {
+            return invalid("token_balances", "an entry needs a pre or a post amount");
+        }
         Ok(())
     }
 }
@@ -297,6 +327,7 @@ mod tests {
             signers: vec!["11111111111111111111111111111111".to_string()],
             account_keys: vec!["11111111111111111111111111111111".to_string()],
             log_messages: None,
+            token_balances: None,
             failure: None,
         }
     }
@@ -384,6 +415,31 @@ mod tests {
     }
 
     #[test]
+    fn a_token_balance_needs_an_amount_on_one_side() {
+        let balance = |pre_amount, post_amount| TokenBalance {
+            account: "11111111111111111111111111111111".to_string(),
+            mint: "11111111111111111111111111111111".to_string(),
+            owner: "11111111111111111111111111111111".to_string(),
+            program_id: "11111111111111111111111111111111".to_string(),
+            decimals: 6,
+            pre_amount,
+            post_amount,
+        };
+        let mut tx = sample();
+        tx.token_balances = Some(vec![balance(Some(5), None), balance(None, Some(7))]);
+        assert_eq!(tx.check_invariants(), Ok(()));
+        let json = serde_json::to_string(&tx).unwrap();
+        assert_eq!(serde_json::from_str::<Transaction>(&json).unwrap(), tx);
+        assert_eq!(balance(Some(5), None).delta(), -5);
+        assert_eq!(
+            balance(Some(0), Some(u64::MAX)).delta(),
+            i128::from(u64::MAX)
+        );
+        tx.token_balances = Some(vec![balance(None, None)]);
+        assert!(tx.check_invariants().is_err());
+    }
+
+    #[test]
     fn serde_round_trips_and_defaults_optional_fields() {
         let tx = sample();
         let json = serde_json::to_string(&tx).unwrap();
@@ -395,6 +451,7 @@ mod tests {
             "local_tx_ts_us",
             "compute_units_consumed",
             "log_messages",
+            "token_balances",
             "failure",
             "signers",
         ] {

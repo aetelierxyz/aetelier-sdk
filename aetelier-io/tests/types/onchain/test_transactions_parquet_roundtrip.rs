@@ -6,8 +6,8 @@ mod roundtrip {
         write_transactions_parquet_timestamped,
     };
     use aetelier_types::onchain::{
-        ChainAddress, Commitment, MatchRole, Transaction, TransactionFailure,
-        TransactionVersion,
+        ChainAddress, Commitment, MatchRole, TokenBalance, Transaction,
+        TransactionFailure, TransactionVersion,
     };
     use tempfile::tempdir;
 
@@ -45,12 +45,30 @@ mod roundtrip {
                 "ComputeBudget111111111111111111111111111111".to_string(),
             ],
             log_messages: None,
+            token_balances: None,
             failure: None,
         }
     }
 
+    fn token_balance(pre_amount: Option<u64>, post_amount: Option<u64>) -> TokenBalance {
+        TokenBalance {
+            account: WHIRLPOOL.to_string(),
+            mint: "BRSxQRUaGswjLs7ewcH7uXj3r7SgmfKSSLLXyCKHZtUo".to_string(),
+            owner: JUPITER_V6.to_string(),
+            program_id: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".to_string(),
+            decimals: 6,
+            pre_amount,
+            post_amount,
+        }
+    }
+
     fn corpus() -> Vec<Transaction> {
-        let success = base(JUPITER_V6, 380_000_123, 4, "sig-a");
+        let mut success = base(JUPITER_V6, 380_000_123, 4, "sig-a");
+        success.token_balances = Some(vec![
+            token_balance(Some(193_586_046_462), Some(197_895_779_141)),
+            token_balance(None, Some(u64::MAX)),
+            token_balance(Some(0), None),
+        ]);
 
         let mut failed = base(JUPITER_V6, 380_000_123, 9, "sig-b");
         failed.success = false;
@@ -79,6 +97,7 @@ mod roundtrip {
         v1.cost_units = None;
         v1.log_messages = Some(Vec::new());
         v1.signers = Vec::new();
+        v1.token_balances = Some(Vec::new());
 
         vec![success, failed, v1]
     }
@@ -93,6 +112,47 @@ mod roundtrip {
         }
         write_transactions_parquet(&written, &path).unwrap();
         assert_eq!(read_transactions_parquet(&path).unwrap(), written);
+    }
+
+    #[test]
+    fn a_file_without_token_balances_reads_as_unrecorded() {
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("v2.parquet");
+        let written = corpus();
+        write_transactions_parquet(&written, &path).unwrap();
+        let batch =
+            ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap())
+                .unwrap()
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+        let kept: Vec<usize> = (0..batch.num_columns())
+            .filter(|&i| batch.schema().field(i).name() != "token_balances")
+            .collect();
+        assert_eq!(kept.len(), 32);
+        let v1: RecordBatch = batch.project(&kept).unwrap();
+        let old = dir.path().join("v1.parquet");
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&old).unwrap(), v1.schema(), None)
+                .unwrap();
+        writer.write(&v1).unwrap();
+        writer.close().unwrap();
+
+        let expected: Vec<Transaction> = written
+            .into_iter()
+            .map(|tx| Transaction {
+                token_balances: None,
+                ..tx
+            })
+            .collect();
+        assert_eq!(read_transactions_parquet(&old).unwrap(), expected);
+        assert_eq!(read_transaction_keys(&old).unwrap().len(), 3);
     }
 
     #[test]

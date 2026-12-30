@@ -1,4 +1,6 @@
-use aetelier_types::onchain::{ChainAddress, MatchRole, TransactionVersion};
+use aetelier_types::onchain::{
+    ChainAddress, MatchRole, TokenBalance, TransactionVersion,
+};
 
 pub const SIGNATURE_LEN: usize = 64;
 
@@ -64,6 +66,7 @@ pub struct DecodedTransaction {
     pub cost_units: Option<u64>,
     pub error: Option<ExecutionError>,
     pub log_messages: Option<Vec<String>>,
+    pub token_balances: Vec<TokenBalance>,
     pub receipt: ReceiptStamp,
 }
 
@@ -155,6 +158,7 @@ pub(crate) mod fixtures {
             cost_units: Some(1_492),
             error: None,
             log_messages: Some(vec![format!("Program {} invoke [1]", key(4))]),
+            token_balances: Vec::new(),
             receipt: ReceiptStamp {
                 local_tx_ts_us: 1_791_321_068_000_000 + tx_index,
                 source_tx_rtt_us: 900,
