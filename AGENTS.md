@@ -154,6 +154,18 @@ A live check against the Spot Testnet, with the user's own Testnet key:
 BINANCE_TESTNET_API_KEY=<key> BINANCE_TESTNET_ED25519_KEY=<pem or path> cargo run -p aetelier-connect --example private_smoke --features private -- --symbol BTCUSDT
 ```
 
+## Rules for changes
+
+- Never add comment lines, for any reason, in any file: no `//`, `///`, `//!`, `/* */` or `#` comments.
+- Leave existing comments, unless the code they describe is removed.
+- Start only tickets in `Ready`. If a ticket is wrong or unclear, stop and ask.
+- Change only what the ticket lists under In scope.
+- Rust only. Shell for scripts. No Python. No Javascript. No Typescript.
+- Commits and PRs: concise, no prose, no attribution, generated-by or session lines.
+- Never expose private data, secrets or provider names.
+- Run the commands under Verify and report their output.
+- Open a PR and stop. Never merge, tag, publish or deploy.
+
 ## Scope
 
 This repository is the open data layer: collection, verification, persistence,
